@@ -39,9 +39,11 @@ type Job struct {
 	SrcProfile  string
 	SrcProvider string
 	SrcRootID   string
+	SrcDriveID  string
 	DstProfile  string
 	DstProvider string
 	DstRootID   string
+	DstDriveID  string
 	Status      string
 	ExportGDocs bool
 	Overwrite   bool
@@ -159,13 +161,13 @@ func (s *Store) JournalMode(ctx context.Context) (string, error) {
 func (s *Store) CreateJob(ctx context.Context, job Job) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO jobs (
-			id, src_profile, src_provider, src_root_id,
-			dst_profile, dst_provider, dst_root_id,
+			id, src_profile, src_provider, src_root_id, src_drive_id,
+			dst_profile, dst_provider, dst_root_id, dst_drive_id,
 			status, export_gdocs, overwrite,
 			total_files, done_files, total_bytes, done_bytes
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		job.ID, job.SrcProfile, job.SrcProvider, job.SrcRootID,
-		job.DstProfile, job.DstProvider, job.DstRootID,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		job.ID, job.SrcProfile, job.SrcProvider, job.SrcRootID, job.SrcDriveID,
+		job.DstProfile, job.DstProvider, job.DstRootID, job.DstDriveID,
 		job.Status, boolToInt(job.ExportGDocs), boolToInt(job.Overwrite),
 		job.TotalFiles, job.DoneFiles, job.TotalBytes, job.DoneBytes,
 	)
@@ -178,8 +180,8 @@ func (s *Store) CreateJob(ctx context.Context, job Job) error {
 // GetJob fetches a job by ID.
 func (s *Store) GetJob(ctx context.Context, id string) (Job, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, src_profile, src_provider, src_root_id,
-		       dst_profile, dst_provider, dst_root_id,
+		SELECT id, src_profile, src_provider, src_root_id, src_drive_id,
+		       dst_profile, dst_provider, dst_root_id, dst_drive_id,
 		       status, export_gdocs, overwrite,
 		       total_files, done_files, total_bytes, done_bytes,
 		       created_at, updated_at
@@ -197,8 +199,8 @@ func (s *Store) GetJob(ctx context.Context, id string) (Job, error) {
 // ListJobs returns all jobs ordered from newest to oldest.
 func (s *Store) ListJobs(ctx context.Context) ([]Job, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, src_profile, src_provider, src_root_id,
-		       dst_profile, dst_provider, dst_root_id,
+		SELECT id, src_profile, src_provider, src_root_id, src_drive_id,
+		       dst_profile, dst_provider, dst_root_id, dst_drive_id,
 		       status, export_gdocs, overwrite,
 		       total_files, done_files, total_bytes, done_bytes,
 		       created_at, updated_at
@@ -475,8 +477,8 @@ func scanJob(scanner rowScanner) (Job, error) {
 	var j Job
 	var exportGDocs, overwrite int
 	err := scanner.Scan(
-		&j.ID, &j.SrcProfile, &j.SrcProvider, &j.SrcRootID,
-		&j.DstProfile, &j.DstProvider, &j.DstRootID,
+		&j.ID, &j.SrcProfile, &j.SrcProvider, &j.SrcRootID, &j.SrcDriveID,
+		&j.DstProfile, &j.DstProvider, &j.DstRootID, &j.DstDriveID,
 		&j.Status, &exportGDocs, &overwrite,
 		&j.TotalFiles, &j.DoneFiles, &j.TotalBytes, &j.DoneBytes,
 		&j.CreatedAt, &j.UpdatedAt,

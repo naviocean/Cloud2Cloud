@@ -188,3 +188,65 @@ func TestClassifyErrorsAndListPagination(t *testing.T) {
 		t.Fatalf("expected ErrQuotaExceeded, got %v", err)
 	}
 }
+
+func TestSharedDriveSupport(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/drives":
+			if strings.Contains(r.URL.RawQuery, "pageToken=d2") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"drives": []SharedDrive{{ID: "0AM-drive-2", Name: "Media Archive"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"nextPageToken": "d2",
+				"drives":        []SharedDrive{{ID: "0AM-drive-1", Name: "Team Docs"}},
+			})
+		case "/files":
+			q := r.URL.Query()
+			if q.Get("corpora") != "drive" || q.Get("driveId") != "0AM-drive-1" {
+				t.Fatalf("missing Shared Drive query params: %s", r.URL.RawQuery)
+			}
+			if strings.Contains(q.Get("q"), "'0AM-drive-1' in parents") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"files": []driveFile{{ID: "sd-sub", Name: "Backups", MimeType: folderMimeType}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []driveFile{{ID: "sd-file", Name: "video.mp4", MimeType: "video/mp4", Size: "42"}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.Client(), WithBaseURL(srv.URL), WithDriveID("0AM-drive-1"))
+
+	drives, err := client.ListSharedDrives(context.Background())
+	if err != nil {
+		t.Fatalf("ListSharedDrives() err = %v", err)
+	}
+	if len(drives) != 2 || drives[0].ID != "0AM-drive-1" || drives[1].Name != "Media Archive" {
+		t.Fatalf("unexpected shared drives: %+v", drives)
+	}
+
+	rootEntry, err := client.ResolvePath(context.Background(), "root")
+	if err != nil || rootEntry.ID != "0AM-drive-1" {
+		t.Fatalf("ResolvePath(root) = %+v, err = %v", rootEntry, err)
+	}
+
+	subEntry, err := client.ResolvePath(context.Background(), "/Backups")
+	if err != nil || subEntry.ID != "sd-sub" {
+		t.Fatalf("ResolvePath(/Backups) = %+v, err = %v", subEntry, err)
+	}
+
+	items, err := client.ListFolder(context.Background(), "sd-sub")
+	if err != nil || len(items) != 1 || items[0].ID != "sd-file" {
+		t.Fatalf("ListFolder(sd-sub) = %+v, err = %v", items, err)
+	}
+}

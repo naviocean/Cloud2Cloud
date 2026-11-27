@@ -30,6 +30,7 @@ type Client struct {
 	httpClient *http.Client
 	apiBase    string
 	uploadBase string
+	driveID    string
 
 	folderLocksMu sync.Mutex
 	folderLocks   map[string]*sync.Mutex
@@ -50,6 +51,19 @@ func WithUploadBaseURL(base string) Option {
 	return func(c *Client) {
 		c.uploadBase = strings.TrimRight(base, "/")
 	}
+}
+
+// WithDriveID scopes path resolution and listings to a specific Google Shared Drive ID.
+func WithDriveID(driveID string) Option {
+	return func(c *Client) {
+		c.driveID = strings.TrimSpace(driveID)
+	}
+}
+
+// SharedDrive represents a Google Workspace Shared Drive.
+type SharedDrive struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // NewClient creates a Google Drive v3 client backed by httpClient (typically oauth2-wrapped).
@@ -105,20 +119,76 @@ func (f driveFile) toEntry(fallbackParent string) (provider.Entry, error) {
 	}, nil
 }
 
-// ResolvePath walks path segments starting at "root" and returns the matching Entry.
+func (c *Client) rootID() string {
+	if c.driveID != "" {
+		return c.driveID
+	}
+	return "root"
+}
+
+func (c *Client) driveScopeParams() string {
+	if c.driveID == "" {
+		return ""
+	}
+	return "&corpora=drive&driveId=" + url.QueryEscape(c.driveID)
+}
+
+// ListSharedDrives lists all Google Shared Drives accessible to the authenticated account.
+func (c *Client) ListSharedDrives(ctx context.Context) ([]SharedDrive, error) {
+	var drives []SharedDrive
+	pageToken := ""
+	for {
+		u := fmt.Sprintf("%s/drives?pageSize=100", c.apiBase)
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, fmt.Errorf("build drives request: %w", err)
+		}
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("list shared drives: %w", err)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read drives response: %w", readErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, classifyHTTPError(resp.StatusCode, resp.Header, body)
+		}
+		var page struct {
+			NextPageToken string        `json:"nextPageToken"`
+			Drives        []SharedDrive `json:"drives"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, fmt.Errorf("decode drives response: %w", err)
+		}
+		drives = append(drives, page.Drives...)
+		if page.NextPageToken == "" {
+			break
+		}
+		pageToken = page.NextPageToken
+	}
+	return drives, nil
+}
+
+// ResolvePath walks path segments starting at My Drive "root" or the configured Shared Drive ID.
 func (c *Client) ResolvePath(ctx context.Context, path string) (provider.Entry, error) {
+	root := c.rootID()
 	trimmed := strings.Trim(strings.TrimSpace(path), "/")
 	if trimmed == "" || trimmed == "root" {
 		return provider.Entry{
-			ID:       "root",
-			Name:     "root",
+			ID:       root,
+			Name:     root,
 			IsDir:    true,
 			MimeType: folderMimeType,
 		}, nil
 	}
 
 	parts := strings.Split(trimmed, "/")
-	currentParent := "root"
+	currentParent := root
 	var current provider.Entry
 	for _, part := range parts {
 		if part == "" {
@@ -139,15 +209,19 @@ func (c *Client) ResolvePath(ctx context.Context, path string) (provider.Entry, 
 
 // ListFolder lists all non-trashed children of folderID across all pages.
 func (c *Client) ListFolder(ctx context.Context, folderID string) ([]provider.Entry, error) {
+	if folderID == "" || folderID == "root" {
+		folderID = c.rootID()
+	}
 	var entries []provider.Entry
 	pageToken := ""
 	query := fmt.Sprintf("'%s' in parents and trashed = false", escapeDriveQuery(folderID))
 
 	for {
-		u := fmt.Sprintf("%s/files?q=%s&pageSize=1000&fields=%s&supportsAllDrives=true&includeItemsFromAllDrives=true",
+		u := fmt.Sprintf("%s/files?q=%s&pageSize=1000&fields=%s&supportsAllDrives=true&includeItemsFromAllDrives=true%s",
 			c.apiBase,
 			url.QueryEscape(query),
 			url.QueryEscape("nextPageToken,files(id,name,parents,mimeType,size,md5Checksum)"),
+			c.driveScopeParams(),
 		)
 		if pageToken != "" {
 			u += "&pageToken=" + url.QueryEscape(pageToken)
@@ -313,8 +387,8 @@ func (c *Client) findItem(ctx context.Context, parentID, name string, filterKind
 			escapeDriveQuery(parentID), escapeDriveQuery(name))
 	}
 
-	u := fmt.Sprintf("%s/files?q=%s&pageSize=1&fields=%s&supportsAllDrives=true&includeItemsFromAllDrives=true",
-		c.apiBase, url.QueryEscape(q), url.QueryEscape("files(id,name,parents,mimeType,size,md5Checksum)"),
+	u := fmt.Sprintf("%s/files?q=%s&pageSize=1&fields=%s&supportsAllDrives=true&includeItemsFromAllDrives=true%s",
+		c.apiBase, url.QueryEscape(q), url.QueryEscape("files(id,name,parents,mimeType,size,md5Checksum)"), c.driveScopeParams(),
 	)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {

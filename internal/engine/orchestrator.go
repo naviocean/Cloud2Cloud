@@ -40,10 +40,12 @@ type Event struct {
 
 // Orchestrator coordinates folder discovery, collision checks, worker execution, and resume.
 type Orchestrator struct {
-	cfg config.Config
-	st  *store.Store
-	src provider.Source
-	dst provider.Dest
+	cfg        config.Config
+	st         *store.Store
+	src        provider.Source
+	dst        provider.Dest
+	srcDriveID string
+	dstDriveID string
 }
 
 // NewOrchestrator creates a migration orchestrator.
@@ -54,6 +56,12 @@ func NewOrchestrator(cfg config.Config, st *store.Store, src provider.Source, ds
 		src: src,
 		dst: dst,
 	}
+}
+
+// SetDriveIDs records optional Google Shared Drive IDs for job persistence and resume.
+func (o *Orchestrator) SetDriveIDs(srcDriveID, dstDriveID string) {
+	o.srcDriveID = srcDriveID
+	o.dstDriveID = dstDriveID
 }
 
 // StartSync discovers the source tree, persists checkpoints, and streams files to dst.
@@ -82,9 +90,11 @@ func (o *Orchestrator) StartSync(
 		SrcProfile:  srcProfile,
 		SrcProvider: srcProvider,
 		SrcRootID:   srcRoot.ID,
+		SrcDriveID:  o.srcDriveID,
 		DstProfile:  dstProfile,
 		DstProvider: dstProvider,
 		DstRootID:   dstRoot.ID,
+		DstDriveID:  o.dstDriveID,
 		Status:      store.JobStatusScanning,
 		ExportGDocs: o.cfg.ExportGDocs,
 		Overwrite:   o.cfg.Overwrite,
@@ -336,8 +346,12 @@ func (o *Orchestrator) resolveOrCreateDestRoot(ctx context.Context, dstPath stri
 		return provider.Entry{}, err
 	}
 
-	// Create missing path segments under root sequentially.
+	// Create missing path segments under the destination root (My Drive or Shared Drive).
+	rootEntry, rootErr := o.dst.ResolvePath(ctx, "root")
 	parentID := "root"
+	if rootErr == nil && rootEntry.ID != "" {
+		parentID = rootEntry.ID
+	}
 	for _, seg := range splitPath(dstPath) {
 		id, ensureErr := o.dst.EnsureFolder(ctx, parentID, seg)
 		if ensureErr != nil {

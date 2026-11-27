@@ -134,3 +134,32 @@ func TestCLIStatusAndAuthListEmpty(t *testing.T) {
 		t.Fatalf("unexpected auth list output: %s", out.String())
 	}
 }
+
+func TestSharedDriveCLIFlagsAndDrivesCommand(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfg := config.Config{
+		LargeLaneWorkers: 2,
+		SmallLaneWorkers: 4,
+		ChunkSize:        8 * 1024 * 1024,
+		LargeThreshold:   16 * 1024 * 1024,
+		TokenFilePath:    filepath.Join(dir, "tokens.json"),
+		DBPath:           filepath.Join(dir, "c2c.db"),
+		MaxRetries:       5,
+	}
+
+	root := NewRootCmd(&cfg)
+	syncCmd, _, err := root.Find([]string{"sync"})
+	if err != nil {
+		t.Fatalf("Find(sync) err = %v", err)
+	}
+	if syncCmd.Flags().Lookup("src-drive-id") == nil || syncCmd.Flags().Lookup("dst-drive-id") == nil {
+		t.Fatalf("expected --src-drive-id and --dst-drive-id flags on sync command")
+	}
+
+	drivesCmd, _, err := root.Find([]string{"drives"})
+	if err != nil || drivesCmd.Name() != "drives" {
+		t.Fatalf("Find(drives) err = %v", err)
+	}
+}

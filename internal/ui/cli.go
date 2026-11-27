@@ -35,6 +35,7 @@ func NewRootCmd(cfg *config.Config) *cobra.Command {
 
 	root.AddCommand(
 		newAuthCmd(cfg),
+		newDrivesCmd(cfg),
 		newSyncCmd(cfg),
 		newResumeCmd(cfg),
 		newStatusCmd(cfg),
@@ -191,6 +192,8 @@ func newAuthRemoveCmd(cfg *config.Config) *cobra.Command {
 }
 
 func newSyncCmd(cfg *config.Config) *cobra.Command {
+	var srcDriveID, dstDriveID string
+
 	cmd := &cobra.Command{
 		Use:   "sync <src-profile>:<path> <dst-profile>:<path>",
 		Short: "Stream files directly from source cloud to Google Drive without disk caching",
@@ -222,7 +225,7 @@ func newSyncCmd(cfg *config.Config) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			srcClient, dstClient, err := buildProviders(cmd.Context(), ts, srcProf, dstProf)
+			srcClient, dstClient, err := buildProviders(cmd.Context(), ts, srcProf, dstProf, srcDriveID, dstDriveID)
 			if err != nil {
 				return err
 			}
@@ -234,6 +237,7 @@ func newSyncCmd(cfg *config.Config) *cobra.Command {
 			defer st.Close()
 
 			orch := engine.NewOrchestrator(*cfg, st, srcClient, dstClient)
+			orch.SetDriveIDs(srcDriveID, dstDriveID)
 			return executeWithUI(cmd.Context(), cfg.NoTUI, cmd.OutOrStdout(), func(runCtx context.Context, events chan<- engine.Event) error {
 				jobID, runErr := orch.StartSync(runCtx, srcProf.Name, srcProf.Provider, srcPath, dstProf.Name, dstProf.Provider, dstPath, events)
 				if jobID != "" && runErr != nil {
@@ -245,7 +249,48 @@ func newSyncCmd(cfg *config.Config) *cobra.Command {
 	}
 
 	bindTransferFlags(cmd, cfg)
+	cmd.Flags().StringVar(&srcDriveID, "src-drive-id", "", "Google Shared Drive ID for source (when source is gdrive)")
+	cmd.Flags().StringVar(&dstDriveID, "dst-drive-id", "", "Google Shared Drive ID for destination")
 	return cmd
+}
+
+func newDrivesCmd(cfg *config.Config) *cobra.Command {
+	return &cobra.Command{
+		Use:   "drives <gdrive-profile>",
+		Short: "List Google Shared Drives accessible to a Google Drive profile",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ts, err := auth.NewTokenStore(cfg.TokenFilePath)
+			if err != nil {
+				return err
+			}
+			prof, err := ts.Get(args[0])
+			if err != nil {
+				return err
+			}
+			if prof.Provider != auth.ProviderGDrive {
+				return fmt.Errorf("profile %q uses provider %q (only gdrive supports Shared Drives)", prof.Name, prof.Provider)
+			}
+			httpClient, err := oauthHTTPClient(cmd.Context(), ts, prof)
+			if err != nil {
+				return err
+			}
+			drives, err := gdrive.NewClient(httpClient).ListSharedDrives(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if len(drives) == 0 {
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No Shared Drives found for this account.")
+				return nil
+			}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+			_, _ = fmt.Fprintln(tw, "DRIVE ID\tNAME")
+			for _, d := range drives {
+				_, _ = fmt.Fprintf(tw, "%s\t%s\n", d.ID, d.Name)
+			}
+			return tw.Flush()
+		},
+	}
 }
 
 func newResumeCmd(cfg *config.Config) *cobra.Command {
@@ -281,12 +326,13 @@ func newResumeCmd(cfg *config.Config) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			srcClient, dstClient, err := buildProviders(cmd.Context(), ts, srcProf, dstProf)
+			srcClient, dstClient, err := buildProviders(cmd.Context(), ts, srcProf, dstProf, job.SrcDriveID, job.DstDriveID)
 			if err != nil {
 				return err
 			}
 
 			orch := engine.NewOrchestrator(*cfg, st, srcClient, dstClient)
+			orch.SetDriveIDs(job.SrcDriveID, job.DstDriveID)
 			return executeWithUI(cmd.Context(), cfg.NoTUI, cmd.OutOrStdout(), func(runCtx context.Context, events chan<- engine.Event) error {
 				return orch.ResumeJob(runCtx, job.ID, events)
 			})
@@ -375,9 +421,12 @@ func ParseRemoteRef(ref string) (string, string, error) {
 	return profile, path, nil
 }
 
-func buildProviders(ctx context.Context, ts *auth.TokenStore, srcProf, dstProf auth.Profile) (provider.Source, provider.Dest, error) {
+func buildProviders(ctx context.Context, ts *auth.TokenStore, srcProf, dstProf auth.Profile, srcDriveID, dstDriveID string) (provider.Source, provider.Dest, error) {
 	if dstProf.Provider != auth.ProviderGDrive {
 		return nil, nil, fmt.Errorf("destination provider %q unsupported in v1 (must be gdrive)", dstProf.Provider)
+	}
+	if srcDriveID != "" && srcProf.Provider != auth.ProviderGDrive {
+		return nil, nil, fmt.Errorf("--src-drive-id is only supported when source provider is gdrive, got %q", srcProf.Provider)
 	}
 
 	srcClient, err := oauthHTTPClient(ctx, ts, srcProf)
@@ -392,13 +441,21 @@ func buildProviders(ctx context.Context, ts *auth.TokenStore, srcProf, dstProf a
 	var src provider.Source
 	switch srcProf.Provider {
 	case auth.ProviderGDrive:
-		src = gdrive.NewClient(srcClient)
+		var opts []gdrive.Option
+		if srcDriveID != "" {
+			opts = append(opts, gdrive.WithDriveID(srcDriveID))
+		}
+		src = gdrive.NewClient(srcClient, opts...)
 	case auth.ProviderOneDrive:
 		src = onedrive.NewClient(srcClient)
 	default:
 		return nil, nil, fmt.Errorf("unsupported source provider %q", srcProf.Provider)
 	}
-	dst := gdrive.NewClient(dstClient)
+	var dstOpts []gdrive.Option
+	if dstDriveID != "" {
+		dstOpts = append(dstOpts, gdrive.WithDriveID(dstDriveID))
+	}
+	dst := gdrive.NewClient(dstClient, dstOpts...)
 	return src, dst, nil
 }
 
