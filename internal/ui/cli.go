@@ -229,6 +229,9 @@ func newSyncCmd(cfg *config.Config) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := validateProviderChunkAlignment(*cfg, dstProf.Provider); err != nil {
+				return err
+			}
 
 			st, err := store.Open(cmd.Context(), cfg.DBPath)
 			if err != nil {
@@ -330,6 +333,9 @@ func newResumeCmd(cfg *config.Config) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := validateProviderChunkAlignment(*cfg, dstProf.Provider); err != nil {
+				return err
+			}
 
 			orch := engine.NewOrchestrator(*cfg, st, srcClient, dstClient)
 			orch.SetDriveIDs(job.SrcDriveID, job.DstDriveID)
@@ -422,11 +428,11 @@ func ParseRemoteRef(ref string) (string, string, error) {
 }
 
 func buildProviders(ctx context.Context, ts *auth.TokenStore, srcProf, dstProf auth.Profile, srcDriveID, dstDriveID string) (provider.Source, provider.Dest, error) {
-	if dstProf.Provider != auth.ProviderGDrive {
-		return nil, nil, fmt.Errorf("destination provider %q unsupported in v1 (must be gdrive)", dstProf.Provider)
-	}
 	if srcDriveID != "" && srcProf.Provider != auth.ProviderGDrive {
 		return nil, nil, fmt.Errorf("--src-drive-id is only supported when source provider is gdrive, got %q", srcProf.Provider)
+	}
+	if dstDriveID != "" && dstProf.Provider != auth.ProviderGDrive {
+		return nil, nil, fmt.Errorf("--dst-drive-id is only supported when destination provider is gdrive, got %q", dstProf.Provider)
 	}
 
 	srcClient, err := oauthHTTPClient(ctx, ts, srcProf)
@@ -451,12 +457,28 @@ func buildProviders(ctx context.Context, ts *auth.TokenStore, srcProf, dstProf a
 	default:
 		return nil, nil, fmt.Errorf("unsupported source provider %q", srcProf.Provider)
 	}
-	var dstOpts []gdrive.Option
-	if dstDriveID != "" {
-		dstOpts = append(dstOpts, gdrive.WithDriveID(dstDriveID))
+
+	var dst provider.Dest
+	switch dstProf.Provider {
+	case auth.ProviderGDrive:
+		var dstOpts []gdrive.Option
+		if dstDriveID != "" {
+			dstOpts = append(dstOpts, gdrive.WithDriveID(dstDriveID))
+		}
+		dst = gdrive.NewClient(dstClient, dstOpts...)
+	case auth.ProviderOneDrive:
+		dst = onedrive.NewClient(dstClient)
+	default:
+		return nil, nil, fmt.Errorf("unsupported destination provider %q", dstProf.Provider)
 	}
-	dst := gdrive.NewClient(dstClient, dstOpts...)
 	return src, dst, nil
+}
+
+func validateProviderChunkAlignment(cfg config.Config, dstProvider string) error {
+	if dstProvider == auth.ProviderOneDrive && cfg.ChunkSize%config.OneDriveChunkAlignment != 0 {
+		return fmt.Errorf("chunk size %d must be a multiple of %d (320KiB) when destination is onedrive", cfg.ChunkSize, config.OneDriveChunkAlignment)
+	}
+	return nil
 }
 
 func oauthHTTPClient(ctx context.Context, ts *auth.TokenStore, prof auth.Profile) (*http.Client, error) {

@@ -16,7 +16,7 @@ import (
 
 const (
 	defaultMicrosoftAuthBase = "https://login.microsoftonline.com"
-	oneDriveScopes           = "Files.Read.All offline_access User.Read"
+	oneDriveScopes           = "Files.ReadWrite.All offline_access User.Read"
 )
 
 // OneDriveOAuthConfig returns an OAuth2 configuration for Microsoft Graph / OneDrive.

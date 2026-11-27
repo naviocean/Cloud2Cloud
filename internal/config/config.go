@@ -9,8 +9,11 @@ import (
 const (
 	// ChunkAlignment is Google Drive's required 256 KiB alignment for non-final resumable chunks.
 	ChunkAlignment int64 = 256 * 1024
+	// OneDriveChunkAlignment is Microsoft Graph's required 320 KiB alignment for upload sessions.
+	OneDriveChunkAlignment int64 = 320 * 1024
 
-	DefaultChunkSize        int64 = 8 * 1024 * 1024
+	// DefaultChunkSize is 10 MiB, an exact multiple of both 256 KiB (GDrive) and 320 KiB (OneDrive).
+	DefaultChunkSize        int64 = 10 * 1024 * 1024
 	DefaultLargeThreshold   int64 = 16 * 1024 * 1024
 	DefaultLargeLaneWorkers int   = 2
 	DefaultSmallLaneWorkers int   = 4

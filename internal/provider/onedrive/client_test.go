@@ -1,11 +1,15 @@
 package onedrive
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -121,5 +125,149 @@ func TestResolvePath(t *testing.T) {
 	_, err = client.ResolvePath(context.Background(), "/Missing")
 	if err == nil || err == provider.ErrNotFound && false {
 		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestOneDriveDestEnsureFolderFindFileAndUploads(t *testing.T) {
+	t.Parallel()
+
+	var createCalls atomic.Int32
+	var createdFolder atomic.Bool
+	var uploadedSession bytes.Buffer
+	var uploadedSimple bytes.Buffer
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/me/drive/root:/Backups":
+			if !createdFolder.Load() {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(graphItem{
+				ID:     "od-dir-1",
+				Name:   "Backups",
+				Folder: &struct{ ChildCount int `json:"childCount"` }{},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/me/drive/root/children":
+			createCalls.Add(1)
+			createdFolder.Store(true)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(graphItem{
+				ID:     "od-dir-1",
+				Name:   "Backups",
+				Folder: &struct{ ChildCount int `json:"childCount"` }{},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/me/drive/items/od-dir-1:/existing.txt":
+			_ = json.NewEncoder(w).Encode(graphItem{
+				ID:   "od-file-1",
+				Name: "existing.txt",
+				Size: 12,
+				File: &struct {
+					MimeType string `json:"mimeType"`
+					Hashes   struct {
+						QuickXorHash string `json:"quickXorHash"`
+					} `json:"hashes"`
+				}{MimeType: "text/plain"},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/me/drive/items/od-dir-1:/small.txt:/content":
+			b, _ := io.ReadAll(r.Body)
+			uploadedSimple.Write(b)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(graphItem{ID: "od-small-1", Name: "small.txt", Size: int64(len(b))})
+		case r.Method == http.MethodPost && r.URL.Path == "/me/drive/items/od-dir-1:/large.bin:/createUploadSession":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"uploadUrl": srv.URL + "/upload-session/abc",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/upload-session/abc":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"nextExpectedRanges": []string{fmt.Sprintf("%d-", uploadedSession.Len())},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/upload-session/abc":
+			b, _ := io.ReadAll(r.Body)
+			uploadedSession.Write(b)
+			if uploadedSession.Len() < 16 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"nextExpectedRanges": []string{fmt.Sprintf("%d-", uploadedSession.Len())},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(graphItem{ID: "od-large-1", Name: "large.bin", Size: int64(uploadedSession.Len())})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.Client(), WithBaseURL(srv.URL))
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, err := client.EnsureFolder(context.Background(), "root", "Backups")
+			if err != nil || id != "od-dir-1" {
+				t.Errorf("EnsureFolder() = %q, err = %v", id, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if createCalls.Load() != 1 {
+		t.Fatalf("createCalls = %d, want 1", createCalls.Load())
+	}
+
+	found, err := client.FindFile(context.Background(), "od-dir-1", "existing.txt")
+	if err != nil || found == nil || found.Size != 12 {
+		t.Fatalf("FindFile() = %+v, err = %v", found, err)
+	}
+
+	smallRes, err := client.UploadMultipart(context.Background(), provider.UploadMeta{
+		ParentID: "od-dir-1",
+		Name:     "small.txt",
+		Size:     5,
+	}, bytes.NewReader([]byte("hello")))
+	if err != nil || smallRes.FileID != "od-small-1" || uploadedSimple.String() != "hello" {
+		t.Fatalf("UploadMultipart() = %+v, err = %v", smallRes, err)
+	}
+
+	uploadURI, err := client.InitResumableUpload(context.Background(), provider.UploadMeta{
+		ParentID: "od-dir-1",
+		Name:     "large.bin",
+		Size:     16,
+	})
+	if err != nil {
+		t.Fatalf("InitResumableUpload() err = %v", err)
+	}
+
+	payload := []byte("0123456789ABCDEF")
+	next, res, err := client.UploadChunk(context.Background(), uploadURI, 0, 16, bytes.NewReader(payload[:8]), 8)
+	if err != nil || res != nil || next != 8 {
+		t.Fatalf("chunk 1 got next=%d res=%v err=%v", next, res, err)
+	}
+
+	queried, err := client.QueryUploadOffset(context.Background(), uploadURI, 16)
+	if err != nil || queried != 8 {
+		t.Fatalf("QueryUploadOffset() = %d, err = %v", queried, err)
+	}
+
+	next, res, err = client.UploadChunk(context.Background(), uploadURI, 8, 16, bytes.NewReader(payload[8:]), 8)
+	if err != nil || res == nil || res.FileID != "od-large-1" || next != 16 {
+		t.Fatalf("chunk 2 got next=%d res=%+v err=%v", next, res, err)
+	}
+	if !bytes.Equal(uploadedSession.Bytes(), payload) {
+		t.Fatalf("uploadedSession mismatch")
+	}
+
+	// Verify 404 on expired session maps to ErrUploadExpired
+	expiredSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer expiredSrv.Close()
+	_, err = client.QueryUploadOffset(context.Background(), expiredSrv.URL+"/gone", 16)
+	if !errors.Is(err, provider.ErrUploadExpired) {
+		t.Fatalf("expected ErrUploadExpired, got %v", err)
 	}
 }

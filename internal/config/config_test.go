@@ -15,6 +15,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.ChunkSize%ChunkAlignment != 0 {
 		t.Fatalf("default chunk size %d is not aligned to %d", cfg.ChunkSize, ChunkAlignment)
 	}
+	if cfg.ChunkSize%OneDriveChunkAlignment != 0 {
+		t.Fatalf("default chunk size %d is not aligned to OneDrive %d", cfg.ChunkSize, OneDriveChunkAlignment)
+	}
 	if cfg.LargeLaneWorkers != DefaultLargeLaneWorkers || cfg.SmallLaneWorkers != DefaultSmallLaneWorkers {
 		t.Fatalf("unexpected lane worker defaults: large=%d small=%d", cfg.LargeLaneWorkers, cfg.SmallLaneWorkers)
 	}

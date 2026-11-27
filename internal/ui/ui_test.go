@@ -7,9 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/naviocean/cloud2cloud/internal/auth"
 	"github.com/naviocean/cloud2cloud/internal/config"
 	"github.com/naviocean/cloud2cloud/internal/engine"
 	"github.com/naviocean/cloud2cloud/internal/store"
+	"golang.org/x/oauth2"
 )
 
 func TestParseRemoteRef(t *testing.T) {
@@ -161,5 +163,29 @@ func TestSharedDriveCLIFlagsAndDrivesCommand(t *testing.T) {
 	drivesCmd, _, err := root.Find([]string{"drives"})
 	if err != nil || drivesCmd.Name() != "drives" {
 		t.Fatalf("Find(drives) err = %v", err)
+	}
+
+	// Verify bidirectional provider construction (GDrive -> OneDrive) and 320KiB alignment check.
+	ts, err := auth.NewTokenStore(cfg.TokenFilePath)
+	if err != nil {
+		t.Fatalf("NewTokenStore() err = %v", err)
+	}
+	gdProf := auth.Profile{Name: "gd", Provider: auth.ProviderGDrive, ClientID: "c1", Token: &oauth2.Token{AccessToken: "t1"}}
+	odProf := auth.Profile{Name: "od", Provider: auth.ProviderOneDrive, ClientID: "c2", Token: &oauth2.Token{AccessToken: "t2"}}
+	if err := ts.Put(gdProf); err != nil {
+		t.Fatalf("Put(gd) err = %v", err)
+	}
+	if err := ts.Put(odProf); err != nil {
+		t.Fatalf("Put(od) err = %v", err)
+	}
+	src, dst, err := buildProviders(context.Background(), ts, gdProf, odProf, "", "")
+	if err != nil || src == nil || dst == nil {
+		t.Fatalf("buildProviders(gdrive -> onedrive) failed: src=%v dst=%v err=%v", src, dst, err)
+	}
+	if err := validateProviderChunkAlignment(config.Config{ChunkSize: config.DefaultChunkSize}, auth.ProviderOneDrive); err != nil {
+		t.Fatalf("DefaultChunkSize should align with OneDrive 320KiB: %v", err)
+	}
+	if err := validateProviderChunkAlignment(config.Config{ChunkSize: 8 * 1024 * 1024}, auth.ProviderOneDrive); err == nil {
+		t.Fatalf("expected error for 8MiB chunk size with OneDrive destination")
 	}
 }
