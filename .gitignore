@@ -1,6 +1,6 @@
-dist/
+/dist/
 *.db
 *.db-wal
 *.db-shm
-c2c
+/c2c
 .DS_Store
