@@ -182,6 +182,14 @@ func TestSharedDriveCLIFlagsAndDrivesCommand(t *testing.T) {
 	if err != nil || src == nil || dst == nil {
 		t.Fatalf("buildProviders(gdrive -> onedrive) failed: src=%v dst=%v err=%v", src, dst, err)
 	}
+	odProf2 := auth.Profile{Name: "od2", Provider: auth.ProviderOneDrive, ClientID: "c3", Token: &oauth2.Token{AccessToken: "t3"}}
+	if err := ts.Put(odProf2); err != nil {
+		t.Fatalf("Put(od2) err = %v", err)
+	}
+	src2, dst2, err := buildProviders(context.Background(), ts, odProf, odProf2, "", "")
+	if err != nil || src2 == nil || dst2 == nil {
+		t.Fatalf("buildProviders(onedrive -> onedrive) failed: src=%v dst=%v err=%v", src2, dst2, err)
+	}
 	if err := validateProviderChunkAlignment(config.Config{ChunkSize: config.DefaultChunkSize}, auth.ProviderOneDrive); err != nil {
 		t.Fatalf("DefaultChunkSize should align with OneDrive 320KiB: %v", err)
 	}

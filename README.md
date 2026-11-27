@@ -150,6 +150,9 @@ c2c sync gd-main:/Archive od-main:/FromSharedDrive --src-drive-id "<SHARED_DRIVE
 c2c sync gd-src:/Archive gd-dst:/ArchiveCopy \
   --src-drive-id "<SRC_SHARED_DRIVE_ID>" \
   --dst-drive-id "<DST_SHARED_DRIVE_ID>"
+
+# 6. OneDrive -> OneDrive (khác tài khoản)
+c2c sync od-src:/Backups od-dst:/BackupsCopy
 ```
 
 ### Bước 5: Kiểm tra tiến độ & Resume
