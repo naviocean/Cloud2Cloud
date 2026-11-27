@@ -1,0 +1,136 @@
+package ui
+
+import (
+	"bytes"
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/naviocean/cloud2cloud/internal/config"
+	"github.com/naviocean/cloud2cloud/internal/engine"
+	"github.com/naviocean/cloud2cloud/internal/store"
+)
+
+func TestParseRemoteRef(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		input       string
+		wantProfile string
+		wantPath    string
+		wantErr     bool
+	}{
+		{name: "standard path", input: "od:/Backups/2026", wantProfile: "od", wantPath: "/Backups/2026"},
+		{name: "empty path defaults to root", input: "gd:", wantProfile: "gd", wantPath: "root"},
+		{name: "missing colon", input: "od/Backups", wantErr: true},
+		{name: "empty profile", input: ":/Backups", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			prof, p, err := ParseRemoteRef(tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if prof != tc.wantProfile || p != tc.wantPath {
+				t.Fatalf("got (%q, %q), want (%q, %q)", prof, p, tc.wantProfile, tc.wantPath)
+			}
+		})
+	}
+}
+
+func TestDashboardModelAndPlainLogger(t *testing.T) {
+	t.Parallel()
+
+	events := make(chan engine.Event, 4)
+	events <- engine.Event{Kind: engine.EventDiscovered, JobID: "job-1", Status: "running", TotalFiles: 2, TotalBytes: 2048}
+	events <- engine.Event{Kind: engine.EventProgress, JobID: "job-1", FileName: "movie.mkv", IsLarge: true, BytesDelta: 1024, DoneBytes: 1024, TotalBytes: 2048}
+	events <- engine.Event{Kind: engine.EventFinished, JobID: "job-1", Status: "completed", DoneFiles: 2, TotalFiles: 2, DoneBytes: 2048, TotalBytes: 2048, Message: "Migration completed"}
+	close(events)
+
+	var out bytes.Buffer
+	RunPlainLogger(events, &out)
+	text := out.String()
+	if !strings.Contains(text, "movie.mkv") || !strings.Contains(text, "Migration completed") {
+		t.Fatalf("unexpected plain logger output: %s", text)
+	}
+
+	m := NewDashboardModel(nil, nil)
+	updated, _ := m.Update(eventMsg(engine.Event{
+		Kind:       engine.EventProgress,
+		JobID:      "job-9",
+		Status:     "running",
+		FileName:   "backup.tar",
+		IsLarge:    true,
+		TotalFiles: 1,
+		TotalBytes: 1024,
+		DoneBytes:  512,
+	}))
+	view := updated.(DashboardModel).View()
+	if !strings.Contains(view, "job-9") || !strings.Contains(view, "[LARGE] backup.tar") {
+		t.Fatalf("unexpected dashboard view:\n%s", view)
+	}
+}
+
+func TestCLIStatusAndAuthListEmpty(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfg := config.Config{
+		LargeLaneWorkers: 2,
+		SmallLaneWorkers: 4,
+		ChunkSize:        8 * 1024 * 1024,
+		LargeThreshold:   16 * 1024 * 1024,
+		TokenFilePath:    filepath.Join(dir, "tokens.json"),
+		DBPath:           filepath.Join(dir, "c2c.db"),
+		MaxRetries:       5,
+	}
+
+	// Seed a job in SQLite so status outputs real data.
+	st, err := store.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("store.Open() err = %v", err)
+	}
+	if err := st.CreateJob(context.Background(), store.Job{
+		ID:          "job-abc",
+		SrcProfile:  "od",
+		SrcProvider: "onedrive",
+		SrcRootID:   "root",
+		DstProfile:  "gd",
+		DstProvider: "gdrive",
+		DstRootID:   "root",
+		Status:      store.JobStatusPausedQuota,
+		TotalFiles:  10,
+		DoneFiles:   4,
+		TotalBytes:  4096,
+		DoneBytes:   2048,
+	}); err != nil {
+		t.Fatalf("CreateJob() err = %v", err)
+	}
+	_ = st.Close()
+
+	var out bytes.Buffer
+	cmd := NewRootCmd(&cfg)
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"status", "job-abc"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("status Execute() err = %v", err)
+	}
+	if !strings.Contains(out.String(), "paused_quota") || !strings.Contains(out.String(), "job-abc") {
+		t.Fatalf("unexpected status output: %s", out.String())
+	}
+
+	out.Reset()
+	cmd2 := NewRootCmd(&cfg)
+	cmd2.SetOut(&out)
+	cmd2.SetArgs([]string{"auth", "list"})
+	if err := cmd2.Execute(); err != nil {
+		t.Fatalf("auth list Execute() err = %v", err)
+	}
+	if !strings.Contains(out.String(), "No profiles configured") {
+		t.Fatalf("unexpected auth list output: %s", out.String())
+	}
+}
