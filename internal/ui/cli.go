@@ -27,11 +27,15 @@ import (
 
 const localSourceProfile = "local"
 
+// Version is injected at build time via -ldflags "-X github.com/naviocean/cloud2cloud/internal/ui.Version=vX.Y.Z".
+var Version = "dev"
+
 // NewRootCmd builds the c2c CLI command tree.
 func NewRootCmd(cfg *config.Config) *cobra.Command {
 	root := &cobra.Command{
-		Use:   "c2c",
-		Short: "Zero-disk streaming migration between OneDrive and Google Drive",
+		Use:     "c2c",
+		Short:   "Zero-disk streaming migration between OneDrive and Google Drive",
+		Version: Version,
 	}
 	root.PersistentFlags().StringVar(&cfg.TokenFilePath, "tokens", cfg.TokenFilePath, "path to OAuth token store")
 	root.PersistentFlags().StringVar(&cfg.DBPath, "db", cfg.DBPath, "path to SQLite checkpoint database")

@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semver bump when auto-tagging (ignored if custom_tag is set)"
+        required: true
+        default: "patch"
+        type: choice
+        options: [patch, minor, major]
+      custom_tag:
+        description: "Optional explicit tag (e.g. v0.2.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TAG="${{ inputs.custom_tag }}"
+          if [ -z "$TAG" ]; then
+            LATEST=$(git tag -l "v*.*.*" --sort=-v:refname | head -n1)
+            [ -z "$LATEST" ] && LATEST="v0.0.0"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "${LATEST#v}"
+            case "${{ inputs.bump }}" in
+              major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+              minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+              patch) PATCH=$((PATCH + 1)) ;;
+            esac
+            TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid tag: $TAG"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go vet ./... && go test -race ./...
+
+  build:
+    needs: [prepare, test]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { goos: linux, arch: amd64, ext: "" }
+          - { goos: linux, arch: arm64, ext: "" }
+          - { goos: darwin, arch: amd64, ext: "" }
+          - { goos: darwin, arch: arm64, ext: "" }
+          - { goos: windows, arch: amd64, ext: ".exe" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.arch }}
+          EXT: ${{ matrix.ext }}
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w -X github.com/naviocean/cloud2cloud/internal/ui.Version=${{ needs.prepare.outputs.tag }}" -o "dist/c2c-${GOOS}-${GOARCH}${EXT}" ./cmd/c2c
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c2c-${{ matrix.goos }}-${{ matrix.arch }}
+          path: dist/c2c-${{ matrix.goos }}-${{ matrix.arch }}${{ matrix.ext }}
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - working-directory: dist
+        run: sha256sum * > checksums.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Cloud2Cloud ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          files: dist/*
