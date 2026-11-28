@@ -26,6 +26,8 @@ type Config struct {
 	SmallLaneWorkers int
 	ChunkSize        int64
 	LargeThreshold   int64
+	Profile          string
+	PrefetchChunks   bool
 	TokenFilePath    string
 	DBPath           string
 	ExportGDocs      bool
@@ -46,6 +48,7 @@ func DefaultConfig() (Config, error) {
 		SmallLaneWorkers: DefaultSmallLaneWorkers,
 		ChunkSize:        DefaultChunkSize,
 		LargeThreshold:   DefaultLargeThreshold,
+		Profile:          ProfileAuto,
 		TokenFilePath:    filepath.Join(baseDir, "tokens.json"),
 		DBPath:           filepath.Join(baseDir, "c2c.db"),
 		ExportGDocs:      false,
@@ -71,6 +74,11 @@ func (c Config) Validate() error {
 	}
 	if c.MaxRetries < 0 {
 		return fmt.Errorf("max retries cannot be negative, got %d", c.MaxRetries)
+	}
+	switch c.Profile {
+	case "", ProfileAuto, ProfileLow, ProfileMedium, ProfileHigh:
+	default:
+		return fmt.Errorf("invalid profile %q (expected auto, low, medium, or high)", c.Profile)
 	}
 	if c.TokenFilePath == "" {
 		return fmt.Errorf("token file path must not be empty")

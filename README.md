@@ -1,74 +1,81 @@
 # Cloud2Cloud (`c2c`)
 
-Công cụ CLI/TUI viết bằng Go giúp **di chuyển dữ liệu dung lượng lớn hai chiều** (**OneDrive ↔ Google Drive**, **Google Drive → Google Drive**, **OneDrive → OneDrive**, hỗ trợ cả **Google My Drive** và **Google Shared Drive**) trên VPS tài nguyên thấp (**20GB disk trống, 1–2GB RAM**).
+**Language:** English | [Tiếng Việt](README.vi.md)
+
+A Go CLI/TUI tool for **high-volume bidirectional cloud-to-cloud migration** (**OneDrive ↔ Google Drive**, **Google Drive → Google Drive**, **OneDrive → OneDrive**, supporting both **Google My Drive** and **Google Shared Drives**) and **1-way local VPS folder upload** (`local:/path` → Cloud) on low-resource VPSes (**20GB free disk, 1–2GB RAM**).
 
 ---
 
-## 1. Tại sao chạy được 500GB+ trên VPS chỉ có 20GB disk?
+## 1. How It Migrates 500GB+ on a 20GB-Disk VPS
 
-`c2c` sử dụng kiến trúc **100% Zero-Disk Streaming Pipe**:
+`c2c` uses a **100% Zero-Disk Streaming Pipe** architecture:
 
 ```text
-OneDrive / Google Drive (Nguồn)
-   │  HTTP Range: bytes=offset-(offset+chunkSize-1) (chỉ kéo 10MiB/chunk)
+OneDrive / Google Drive / Local VPS Folder (Source)
+   │  HTTP Range: bytes=offset-(offset+chunkSize-1) (10MiB/chunk)
    ▼
-[RAM Buffer 10MiB trong sync.Pool]  ◄── 0 bytes dữ liệu file xuống ổ cứng VPS
+[10MiB RAM Buffer via sync.Pool]  ◄── 0 bytes of file data written to VPS disk
    │  Resumable Upload Session (Google 308 / OneDrive 202 Accepted)
    ▼
-Google Drive (My Drive / Shared Drive) hoặc OneDrive (Đích)
+Google Drive (My Drive / Shared Drive) or OneDrive (Destination)
 ```
 
-- **Không tải file về VPS:** Toàn bộ dữ liệu chảy thẳng qua các buffer RAM kích thước cố định (`sync.Pool`, mặc định `10MiB` — là bội số chung của cả `256KiB` Google Drive lẫn `320KiB` OneDrive).
-- **Ổ cứng 20GB chỉ chứa metadata nhẹ:** Binary `c2c` (`~12MB`), file token `~/.config/c2c/tokens.json` (`0600`), và file checkpoint SQLite WAL `~/.config/c2c/c2c.db` (`0600`). Ngay cả với ~200.000 file nhỏ, SQLite DB chỉ chiếm khoảng vài chục MB.
+- **No local staging on VPS:** All file payloads stream through fixed-size RAM buffers (`sync.Pool`, default `10MiB` — a common multiple of Google Drive's `256KiB` and OneDrive's `320KiB` chunk alignment).
+- **Lightweight metadata on disk:** Only the `c2c` static binary (`~12MB`), `~/.config/c2c/tokens.json` (`0600`), and the SQLite WAL checkpoint DB `~/.config/c2c/c2c.db` (`0600`). Even with ~200,000 small files, the SQLite DB stays in the tens of MBs.
 - **2-Lane Worker Pool:**
-  - **Large Lane** (`>= 16MiB`, mặc định `2` workers): dùng Resumable Upload Session (`Content-Range`), lưu `upload_uri` và `uploaded_bytes` sau mỗi chunk.
-  - **Small Lane** (`< 16MiB`, mặc định `4` workers): dùng Multipart Upload (Google Drive) hoặc Simple PUT / Upload Session (OneDrive) để file nhỏ không bị nghẽn sau file video hàng chục GB.
-  - Tổng RAM cho buffer transfer luôn nằm dưới **~160MB**.
+  - **Large Lane** (`>= 16MiB`, default `2` workers): Resumable Upload Session (`Content-Range`), persisting `upload_uri` and `uploaded_bytes` after every chunk.
+  - **Small Lane** (`< 16MiB`, default `4` workers): Multipart Upload (Google Drive) or Simple PUT / Upload Session (OneDrive) so small files never queue behind multi-GB videos.
+  - Total transfer buffer RAM stays under **~160MB**.
 
 ---
 
-## 2. Tính năng chính
+## 2. Key Features
 
-- **Hỗ trợ 2 chiều đầy đủ:**
-  - **OneDrive → Google Drive** (My Drive hoặc Shared Drive)
-  - **Google Drive** (My Drive hoặc Shared Drive) **→ OneDrive**
-  - **Google Drive → Google Drive** (khác tài khoản, hỗ trợ Shared Drive ở cả 2 đầu)
-  - **OneDrive → OneDrive** (khác tài khoản)
-- **Resume chính xác từng chunk (`c2c resume <job-id>`):** Khi bấm `Ctrl+C`, đứt mạng, hoặc chạm ngưỡng **750GB/ngày** của Google Drive (`paused_quota`), lần chạy sau sẽ hỏi lại offset thực tế trên server (`Content-Range: bytes */total` với Google Drive hoặc `GET uploadUrl` với OneDrive) và chạy tiếp ngay đúng chunk đang dở.
-- **Headless OAuth2 cho VPS không có trình duyệt:**
-  - **Google Drive:** OAuth2 PKCE — in link xác thực trên terminal, mở ở máy cá nhân rồi dán redirect URL/code vào VPS.
-  - **OneDrive:** OAuth2 Device Code — hiển thị link + mã xác nhận để nhập trên trình duyệt máy cá nhân.
-  - Có thể auth trên máy cá nhân rồi `scp ~/.config/c2c/tokens.json` lên VPS.
-- **Chống lỗi thực tế:**
-  - Tự động refresh `@microsoft.graph.downloadUrl` của OneDrive khi URL hết hạn giữa chừng (`401`/`403`) lúc tải file nhiều giờ.
-  - Mutex chống tạo trùng thư mục khi nhiều worker chạy song song ở cả Google Drive và OneDrive.
-  - Tính `MD5` on-the-fly qua `io.TeeReader` để đối chiếu toàn vẹn (`size` + `md5Checksum` khi đích là Google Drive).
-  - Exponential Backoff + Jitter khi gặp `429` / `503` / `rateLimitExceeded`, và tự tạm dừng `paused_quota` khi hết hạn mức ngày.
-  - Tùy chọn bỏ qua (`--skip-gdocs`, mặc định) hoặc export Google Docs/Sheets/Slides sang `.docx`/`.xlsx`/`.pptx` (`--export-gdocs`).
+- **Full bidirectional cloud transfer + 1-way local upload:**
+  - **OneDrive → Google Drive** (My Drive or Shared Drive)
+  - **Google Drive** (My Drive or Shared Drive) **→ OneDrive**
+  - **Google Drive → Google Drive** (cross-account, Shared Drives supported on both ends)
+  - **OneDrive → OneDrive** (cross-account)
+  - **Local VPS Folder (`local:/path`) → Google Drive / OneDrive** (1-way; skips symlinks, skips files modified mid-transfer without failing the job)
+- **Full-Screen 2-Column TUI:**
+  - Live discovery & collision-check progress (spinner, current folder/item, folder/file/byte counters).
+  - Per-worker slot status (`L1`..`Ln`, `S1`..`Sm`) with per-file progress, 10-second rolling speed & ETA, and a rolling Recent Activity log.
+  - Plain line-by-line logger mode via `--no-tui` for `nohup` / log redirection.
+- **Chunk-Exact Resume (`c2c resume <job-id>`):** On `Ctrl+C`, network drops, or hitting Google Drive's **750GB/day** upload cap (`paused_quota`), resuming queries the server's actual offset (`Content-Range: bytes */total` on Google Drive or `GET uploadUrl` on OneDrive) and continues from the exact interrupted chunk.
+- **Headless OAuth2 for Browserless VPSes:**
+  - **Google Drive:** OAuth2 PKCE — prints auth URL on terminal; open on your local browser and paste the redirect URL/code back into the VPS.
+  - **OneDrive:** OAuth2 Device Code — displays a verification URL and one-time code to approve from any browser.
+  - Or authenticate locally and `scp ~/.config/c2c/tokens.json` to your VPS.
+- **Production Resilience:**
+  - Automatically refreshes OneDrive `@microsoft.graph.downloadUrl` on mid-transfer `401`/`403` expiration during multi-hour downloads.
+  - Per-folder mutexes prevent duplicate folder creation under concurrent workers on both Google Drive and OneDrive.
+  - On-the-fly `MD5` verification via `io.TeeReader` (`size` + `md5Checksum` when destination is Google Drive).
+  - Exponential Backoff + Jitter on `429` / `503` / `rateLimitExceeded`, plus automatic `paused_quota` checkpointing on daily limits.
+  - Skip Google Workspace docs by default (`--skip-gdocs`) or export them to `.docx`/`.xlsx`/`.pptx` (`--export-gdocs`).
 
 ---
 
-## 3. Cài đặt & Build cho VPS Linux
+## 3. Build & Install for Linux VPS
 
-### Build static binary (`CGO_ENABLED=0`)
+### Build static binaries (`CGO_ENABLED=0`)
 
 ```bash
-# Build cả Linux amd64 và arm64
+# Build both Linux amd64 and arm64
 make build-linux-amd64 build-linux-arm64
 
-# File xuất ra tại:
+# Output binaries:
 # - dist/c2c-linux-amd64 (~12MB)
 # - dist/c2c-linux-arm64 (~11MB)
 ```
 
-Copy lên VPS và cấp quyền thực thi:
+Copy to your VPS and make executable:
 
 ```bash
 scp dist/c2c-linux-amd64 user@your-vps:/usr/local/bin/c2c
 ssh user@your-vps "chmod +x /usr/local/bin/c2c"
 ```
 
-### Kiểm tra test & lint (dành cho phát triển)
+### Run tests & vet (development)
 
 ```bash
 make race   # go test -race -cover ./...
@@ -77,58 +84,58 @@ make vet    # go vet ./...
 
 ---
 
-## 4. Chuẩn bị OAuth2 Client ID
+## 4. OAuth2 Client Setup
 
 ### Google Drive
-1. Vào Google Cloud Console → tạo Project → bật **Google Drive API**.
-2. Tạo OAuth 2.0 Client ID (loại **Desktop app** hoặc **Web application** với Redirect URI `http://localhost:8085/callback`).
-3. Lấy `Client ID` và `Client Secret`.
+1. Open Google Cloud Console → create a Project → enable **Google Drive API**.
+2. Create an OAuth 2.0 Client ID (**Desktop app** or **Web application** with Redirect URI `http://localhost:8085/callback`).
+3. Copy the `Client ID` and `Client Secret`.
 
 ### OneDrive (Microsoft Entra ID)
-1. Vào Azure Portal → **App registrations** → tạo App mới.
-2. Chọn loại tài khoản hỗ trợ cá nhân/tổ chức (`common`).
-3. Bật **Allow public client flows = Yes** (để dùng Device Code flow).
-4. Cấp quyền Microsoft Graph Delegated: `Files.ReadWrite.All`, `offline_access`, `User.Read` (cần `ReadWrite` để hỗ trợ cả chiều ghi vào OneDrive).
-5. Lấy `Application (client) ID`.
+1. Open Azure Portal / Microsoft Entra Admin Center → **App registrations** → **New registration**.
+2. Select **Any Entra ID Tenant + Personal Microsoft accounts** (`common`).
+3. Under **Authentication → Advanced settings**, set **Allow public client flows = Yes** (required for Device Code flow).
+4. Under **API permissions → Microsoft Graph → Delegated permissions**, add `Files.ReadWrite.All`, `offline_access`, and `User.Read`.
+5. Copy the **Application (client) ID**.
 
 ---
 
-## 5. Hướng dẫn sử dụng
+## 5. Usage
 
-### Bước 1: Thiết lập giới hạn RAM trên VPS nhỏ
+### Step 1: Set RAM soft limit on small VPSes
 
 ```bash
-# VPS 1GB RAM:
+# 1GB RAM VPS:
 export GOMEMLIMIT=900MiB
 
-# VPS 2GB RAM:
+# 2GB RAM VPS:
 export GOMEMLIMIT=1500MiB
 ```
 
-### Bước 2: Đăng nhập các tài khoản
+### Step 2: Authenticate cloud profiles
 
 ```bash
-# Thêm tài khoản OneDrive (dùng Device Code flow)
+# Add OneDrive profile (Device Code flow)
 c2c auth add od-main --provider onedrive --client-id "<AZURE_CLIENT_ID>"
 
-# Thêm tài khoản Google Drive (dùng PKCE paste-URL)
+# Add Google Drive profile (PKCE paste-URL flow)
 c2c auth add gd-main --provider gdrive \
   --client-id "<GOOGLE_CLIENT_ID>" \
   --client-secret "<GOOGLE_CLIENT_SECRET>"
 
-# Kiểm tra danh sách tài khoản đã lưu (tokens.json quyền 0600)
+# List saved profiles (tokens.json has 0600 permissions)
 c2c auth list
 ```
 
-*(Hoặc gán qua biến môi trường `C2C_GDRIVE_CLIENT_ID`, `C2C_GDRIVE_CLIENT_SECRET`, `C2C_ONEDRIVE_CLIENT_ID`.)*
+*(You can also set `C2C_GDRIVE_CLIENT_ID`, `C2C_GDRIVE_CLIENT_SECRET`, and `C2C_ONEDRIVE_CLIENT_ID` via environment variables.)*
 
-### Bước 3: Tra ID của Google Shared Drive (nếu dùng Shared Drive)
+### Step 3: Look up Google Shared Drive IDs (optional)
 
 ```bash
 c2c drives gd-main
 ```
 
-### Bước 4: Chạy di chuyển dữ liệu (khuyên dùng trong `tmux`)
+### Step 4: Run migrations (recommended inside `tmux`)
 
 ```bash
 tmux new -s migrate
@@ -146,49 +153,54 @@ c2c sync gd-main:/Projects od-main:/FromGDrive --export-gdocs
 # 4. Google Shared Drive -> OneDrive
 c2c sync gd-main:/Archive od-main:/FromSharedDrive --src-drive-id "<SHARED_DRIVE_ID>"
 
-# 5. Google Shared Drive -> Google Shared Drive khác
+# 5. Google Shared Drive -> another Google Shared Drive
 c2c sync gd-src:/Archive gd-dst:/ArchiveCopy \
   --src-drive-id "<SRC_SHARED_DRIVE_ID>" \
   --dst-drive-id "<DST_SHARED_DRIVE_ID>"
 
-# 6. OneDrive -> OneDrive (khác tài khoản)
+# 6. OneDrive -> OneDrive (cross-account)
 c2c sync od-src:/Backups od-dst:/BackupsCopy
+
+# 7. Existing VPS local folder -> Google Drive / OneDrive (1-way)
+# (No auth add needed for local; skips symlinks; skips files modified mid-transfer)
+c2c sync local:/var/backups gd-main:/VPSBackups
 ```
 
-### Bước 5: Kiểm tra tiến độ & Resume
+### Step 5: Check status & resume
 
 ```bash
-# Xem tất cả jobs
+# List all jobs
 c2c status
 
-# Xem chi tiết số file pending/done/skipped/failed của 1 job
+# Inspect pending/done/skipped/failed counts for a job
 c2c status job-a1b2c3d4e5f6
 
-# Tiếp tục job bị ngắt (Ctrl+C, rớt mạng, hoặc paused_quota sau 24h)
+# Resume an interrupted or quota-paused job
 c2c resume job-a1b2c3d4e5f6
 ```
 
 ---
 
-## 6. Tham chiếu Flags
+## 6. Flags Reference
 
-| Flag | Mặc định | Mô tả |
+| Flag | Default | Description |
 |---|---|---|
-| `--tokens` | `~/.config/c2c/tokens.json` | Đường dẫn file lưu OAuth2 profiles (`0600`) |
-| `--db` | `~/.config/c2c/c2c.db` | Đường dẫn SQLite checkpoint database (`0600`, WAL) |
-| `--chunk-size` | `10485760` (10MiB) | Kích thước chunk resumable (Google Drive yêu cầu bội số `256KiB`; OneDrive yêu cầu bội số `320KiB`; mặc định `10MiB` khớp cả hai) |
-| `--large-workers` | `2` | Số worker song song cho file lớn (`>= 16MiB`) |
-| `--small-workers` | `4` | Số worker song song cho file nhỏ (`< 16MiB`) |
-| `--src-drive-id` | `""` (My Drive) | ID của Google Shared Drive ở nguồn |
-| `--dst-drive-id` | `""` (My Drive) | ID của Google Shared Drive ở đích |
-| `--export-gdocs` | `false` | Export Google Docs/Sheets/Slides sang `.docx`/`.xlsx`/`.pptx` |
-| `--overwrite` | `false` | Ghi đè file đích ngay cả khi trùng tên và `size` |
-| `--no-tui` | `false` | Tắt giao diện Bubbletea, in log từng dòng (hợp cho `nohup`/redirect file) |
+| `--tokens` | `~/.config/c2c/tokens.json` | Path to OAuth2 profiles store (`0600`) |
+| `--db` | `~/.config/c2c/c2c.db` | Path to SQLite checkpoint database (`0600`, WAL) |
+| `--profile` | `auto` | Hardware tuning profile (`auto`, `low`, `medium`, `high`) — auto-detects cgroup/host RAM and sets `GOMEMLIMIT` |
+| `--chunk-size` | `10485760` (10MiB) | Resumable chunk size (Google Drive requires `256KiB` multiples; OneDrive requires `320KiB` multiples; `10MiB` satisfies both) |
+| `--large-workers` | `2` | Parallel workers for large files (`>= 16MiB`) |
+| `--small-workers` | `4` | Parallel workers for small files (`< 16MiB`) |
+| `--src-drive-id` | `""` (My Drive) | Source Google Shared Drive ID |
+| `--dst-drive-id` | `""` (My Drive) | Destination Google Shared Drive ID |
+| `--export-gdocs` | `false` | Export Google Docs/Sheets/Slides to `.docx`/`.xlsx`/`.pptx` |
+| `--overwrite` | `false` | Overwrite destination files even when name and `size` match |
+| `--no-tui` | `false` | Disable Bubbletea TUI and print plain line-by-line logs |
 
 ---
 
-## 7. Mẹo tối ưu cho VPS 20GB disk / 1–2GB RAM
+## 7. Tuning Tips for 20GB Disk / 1–2GB RAM VPSes
 
-- **500GB dữ liệu & giới hạn Google Drive:** Google Drive giới hạn upload **750GB/ngày/tài khoản**. Với 500GB, `c2c` có thể hoàn thành trong một lượt; nếu vượt 750GB/ngày trong cùng ngày, job sẽ chuyển sang `paused_quota` để bạn chạy `c2c resume <job-id>` vào ngày hôm sau.
-- **VPS 1GB RAM:** Giữ nguyên mặc định `--large-workers=2 --small-workers=4 --chunk-size=10485760` và đặt `GOMEMLIMIT=900MiB`.
-- **VPS 2GB RAM + nhiều file nhỏ:** Có thể tăng `--small-workers=6` và đặt `GOMEMLIMIT=1500MiB`.
+- **500GB+ migrations & Google Drive daily cap:** Google Drive enforces a **750GB/day/account** upload limit. If a job hits the daily cap, `c2c` marks it `paused_quota` so you can run `c2c resume <job-id>` the next day without re-uploading completed chunks.
+- **1GB RAM VPS:** Keep the defaults `--large-workers=2 --small-workers=4 --chunk-size=10485760` and set `GOMEMLIMIT=900MiB`.
+- **2GB RAM VPS with many small files:** You can bump `--small-workers=6` and set `GOMEMLIMIT=1500MiB`.

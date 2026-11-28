@@ -320,6 +320,47 @@ func (s *Store) UpsertFile(ctx context.Context, file FileRecord) error {
 	return nil
 }
 
+// UpsertFilesBatch inserts or updates a slice of discovered files in a single SQLite transaction.
+func (s *Store) UpsertFilesBatch(ctx context.Context, files []FileRecord) error {
+	if len(files) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin batch upsert tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO files (
+			job_id, source_id, dest_parent_id, name, mime_type, size,
+			checksum, status, upload_uri, uploaded_bytes, retry_count, last_error
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(job_id, source_id) DO UPDATE SET
+			dest_parent_id = excluded.dest_parent_id,
+			name = excluded.name,
+			mime_type = excluded.mime_type,
+			size = excluded.size,
+			updated_at = CURRENT_TIMESTAMP`)
+	if err != nil {
+		return fmt.Errorf("prepare batch upsert: %w", err)
+	}
+	defer stmt.Close()
+
+	for _, file := range files {
+		if _, err := stmt.ExecContext(ctx,
+			file.JobID, file.SourceID, file.DestParentID, file.Name, file.MimeType, file.Size,
+			file.Checksum, file.Status, file.UploadURI, file.UploadedBytes, file.RetryCount, file.LastError,
+		); err != nil {
+			return fmt.Errorf("batch upsert file %s: %w", file.SourceID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit batch upsert: %w", err)
+	}
+	return nil
+}
+
 // ListPendingOrRunningFiles returns files eligible for execution or resume.
 func (s *Store) ListPendingOrRunningFiles(ctx context.Context, jobID string) ([]FileRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `

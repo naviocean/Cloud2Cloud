@@ -6,7 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/naviocean/cloud2cloud/internal/config"
 	"github.com/naviocean/cloud2cloud/internal/provider"
@@ -25,17 +28,27 @@ const (
 
 // Event carries live migration metrics without blocking worker execution.
 type Event struct {
-	Kind       EventKind
-	JobID      string
-	Status     string
-	FileName   string
-	IsLarge    bool
-	BytesDelta int64
-	TotalFiles int64
-	DoneFiles  int64
-	TotalBytes int64
-	DoneBytes  int64
-	Message    string
+	Kind         EventKind
+	JobID        string
+	Status       string
+	SrcLabel     string
+	DstLabel     string
+	WorkerID     string
+	WorkerState  string
+	FileName     string
+	IsLarge      bool
+	BytesDelta   int64
+	FileBytes    int64
+	FileSize     int64
+	TotalFiles   int64
+	DoneFiles    int64
+	SkippedFiles int64
+	FailedFiles  int64
+	TotalBytes   int64
+	DoneBytes    int64
+	ScanFolders  int64
+	ScanPhase    string
+	Message      string
 }
 
 // Orchestrator coordinates folder discovery, collision checks, worker execution, and resume.
@@ -103,9 +116,19 @@ func (o *Orchestrator) StartSync(
 		return "", err
 	}
 
-	emitEvent(events, Event{Kind: EventScanning, JobID: jobID, Status: store.JobStatusScanning, Message: "Discovering source tree..."})
+	srcLabel := srcProfile + ":" + srcPath
+	dstLabel := dstProfile + ":" + dstPath
+	emitEvent(events, Event{
+		Kind:     EventScanning,
+		JobID:    jobID,
+		Status:   store.JobStatusScanning,
+		SrcLabel: srcLabel,
+		DstLabel: dstLabel,
+		ScanPhase: "listing",
+		Message:  srcPath,
+	})
 
-	totalFiles, totalBytes, err := o.discoverTree(ctx, jobID, srcRoot, dstRoot)
+	totalFiles, totalBytes, skippedFiles, err := o.discoverTree(ctx, jobID, srcRoot, dstRoot, srcPath, events)
 	if err != nil {
 		_ = o.st.UpdateJobStatus(context.Background(), jobID, store.JobStatusFailed)
 		return jobID, fmt.Errorf("discover source tree: %w", err)
@@ -117,11 +140,14 @@ func (o *Orchestrator) StartSync(
 	job.TotalBytes = totalBytes
 
 	emitEvent(events, Event{
-		Kind:       EventDiscovered,
-		JobID:      jobID,
-		Status:     store.JobStatusRunning,
-		TotalFiles: totalFiles,
-		TotalBytes: totalBytes,
+		Kind:         EventDiscovered,
+		JobID:        jobID,
+		Status:       store.JobStatusRunning,
+		SrcLabel:     srcLabel,
+		DstLabel:     dstLabel,
+		TotalFiles:   totalFiles,
+		SkippedFiles: skippedFiles,
+		TotalBytes:   totalBytes,
 	})
 
 	return jobID, o.runJob(ctx, job, events)
@@ -164,19 +190,49 @@ func (o *Orchestrator) runJob(ctx context.Context, job store.Job, events chan<- 
 
 	var doneBytes atomic.Int64
 	doneBytes.Store(job.DoneBytes)
+	var doneFiles atomic.Int64
+	doneFiles.Store(job.DoneFiles)
+	var skippedFiles atomic.Int64
+	var failedFiles atomic.Int64
+	if counts, err := o.st.GetJobFileCounts(ctx, job.ID); err == nil {
+		doneFiles.Store(counts.Done)
+		skippedFiles.Store(counts.Skipped)
+		failedFiles.Store(counts.Failed)
+	}
 
-	wp := NewWorkerPool(o.cfg, o.st, o.src, o.dst, job.ID, func(fileName string, isLarge bool, delta int64) {
-		curBytes := doneBytes.Add(delta)
+	srcLabel := job.SrcProfile + ":" + job.SrcRootID
+	dstLabel := job.DstProfile + ":" + job.DstRootID
+
+	wp := NewWorkerPool(o.cfg, o.st, o.src, o.dst, job.ID, func(u ProgressUpdate) {
+		curBytes := doneBytes.Add(u.DeltaBytes)
+		switch u.WorkerState {
+		case "done":
+			doneFiles.Add(1)
+		case "skipped":
+			skippedFiles.Add(1)
+		case "failed":
+			failedFiles.Add(1)
+		}
 		emitEvent(events, Event{
-			Kind:       EventProgress,
-			JobID:      job.ID,
-			Status:     store.JobStatusRunning,
-			FileName:   fileName,
-			IsLarge:    isLarge,
-			BytesDelta: delta,
-			TotalFiles: job.TotalFiles,
-			TotalBytes: job.TotalBytes,
-			DoneBytes:  curBytes,
+			Kind:         EventProgress,
+			JobID:        job.ID,
+			Status:       store.JobStatusRunning,
+			SrcLabel:     srcLabel,
+			DstLabel:     dstLabel,
+			WorkerID:     u.WorkerID,
+			WorkerState:  u.WorkerState,
+			FileName:     u.FileName,
+			IsLarge:      u.IsLarge,
+			BytesDelta:   u.DeltaBytes,
+			FileBytes:    u.FileBytes,
+			FileSize:     u.FileSize,
+			TotalFiles:   job.TotalFiles,
+			DoneFiles:    doneFiles.Load(),
+			SkippedFiles: skippedFiles.Load(),
+			FailedFiles:  failedFiles.Load(),
+			TotalBytes:   job.TotalBytes,
+			DoneBytes:    curBytes,
+			Message:      u.Message,
 		})
 	})
 
@@ -221,46 +277,151 @@ func (o *Orchestrator) runJob(ctx context.Context, job store.Job, events chan<- 
 	return nil
 }
 
-func (o *Orchestrator) discoverTree(ctx context.Context, jobID string, srcRoot, dstRoot provider.Entry) (int64, int64, error) {
+const discoveryWorkers = 4
+
+func (o *Orchestrator) discoverTree(ctx context.Context, jobID string, srcRoot, dstRoot provider.Entry, rootPath string, events chan<- Event) (int64, int64, int64, error) {
 	if !srcRoot.IsDir {
-		addedBytes, skipped, err := o.enqueueFile(ctx, jobID, dstRoot.ID, srcRoot)
-		if err != nil {
-			return 0, 0, err
+		var existing *provider.Entry
+		if !o.cfg.Overwrite && !srcRoot.IsGoogleDoc {
+			var err error
+			existing, err = o.dst.FindFile(ctx, dstRoot.ID, srcRoot.Name)
+			if err != nil {
+				return 0, 0, 0, fmt.Errorf("check collision %q: %w", srcRoot.Name, err)
+			}
+		}
+		rec, addedBytes, skipped := buildDiscoveredFileRecord(jobID, dstRoot.ID, srcRoot, existing, o.cfg)
+		if err := o.st.UpsertFile(ctx, rec); err != nil {
+			return 0, 0, 0, err
 		}
 		if skipped {
-			return 1, 0, nil
+			return 1, 0, 1, nil
 		}
-		return 1, addedBytes, nil
+		return 1, addedBytes, 0, nil
 	}
 
 	type dirPair struct {
-		srcID string
-		dstID string
+		srcID    string
+		dstID    string
+		path     string
+		dstIsNew bool
 	}
-	queue := []dirPair{{srcID: srcRoot.ID, dstID: dstRoot.ID}}
 
-	var totalFiles int64
-	var totalBytes int64
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	for len(queue) > 0 {
-		if ctx.Err() != nil {
-			return 0, 0, ctx.Err()
+	sem := make(chan struct{}, discoveryWorkers)
+	var wg sync.WaitGroup
+	var totalFiles, totalBytes, skippedFiles, scanFolders atomic.Int64
+	var firstErrMu sync.Mutex
+	var firstErr error
+	var emitMu sync.Mutex
+	lastEmit := time.Time{}
+
+	setErr := func(err error) {
+		if err == nil {
+			return
 		}
-		cur := queue[0]
-		queue = queue[1:]
+		firstErrMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		firstErrMu.Unlock()
+		cancel()
+	}
 
-		entries, err := o.src.ListFolder(ctx, cur.srcID)
-		if err != nil {
-			return 0, 0, fmt.Errorf("list folder %s: %w", cur.srcID, err)
+	maybeEmitScan := func(phase, folderPath, fileName string, force bool) {
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		if !force && time.Since(lastEmit) < 150*time.Millisecond {
+			return
+		}
+		lastEmit = time.Now()
+		emitEvent(events, Event{
+			Kind:         EventScanning,
+			JobID:        jobID,
+			Status:       store.JobStatusScanning,
+			ScanFolders:  scanFolders.Load(),
+			ScanPhase:    phase,
+			FileName:     fileName,
+			TotalFiles:   totalFiles.Load(),
+			SkippedFiles: skippedFiles.Load(),
+			TotalBytes:   totalBytes.Load(),
+			Message:      folderPath,
+		})
+	}
+
+	var processDir func(cur dirPair)
+	processDir = func(cur dirPair) {
+		defer wg.Done()
+
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-runCtx.Done():
+			return
 		}
 
-		for _, entry := range entries {
+		scanFolders.Add(1)
+		maybeEmitScan("listing", cur.path, "", true)
+
+		var srcEntries []provider.Entry
+		var dstEntries []provider.Entry
+		var srcErr, dstErr error
+
+		var listWG sync.WaitGroup
+		listWG.Add(1)
+		go func() {
+			defer listWG.Done()
+			srcEntries, srcErr = o.src.ListFolder(runCtx, cur.srcID)
+		}()
+		if !cur.dstIsNew {
+			listWG.Add(1)
+			go func() {
+				defer listWG.Done()
+				dstEntries, dstErr = o.dst.ListFolder(runCtx, cur.dstID)
+			}()
+		}
+		listWG.Wait()
+
+		if srcErr != nil {
+			setErr(fmt.Errorf("list folder %s: %w", cur.srcID, srcErr))
+			return
+		}
+		if dstErr != nil {
+			setErr(fmt.Errorf("list destination folder %s: %w", cur.dstID, dstErr))
+			return
+		}
+
+		dstFiles := make(map[string]provider.Entry, len(dstEntries))
+		dstFolders := make(map[string]string)
+		for _, de := range dstEntries {
+			if de.IsDir {
+				dstFolders[de.Name] = de.ID
+			} else {
+				dstFiles[de.Name] = de
+			}
+		}
+
+		batch := make([]store.FileRecord, 0, len(srcEntries))
+		var folderAddedBytes int64
+		var folderSkipped int64
+
+		for _, entry := range srcEntries {
+			if runCtx.Err() != nil {
+				return
+			}
 			if entry.IsDir {
-				destDirID, err := o.dst.EnsureFolder(ctx, cur.dstID, entry.Name)
-				if err != nil {
-					return 0, 0, fmt.Errorf("ensure folder %q: %w", entry.Name, err)
+				destDirID, exists := dstFolders[entry.Name]
+				dstIsNew := !exists
+				if !exists {
+					var err error
+					destDirID, err = o.dst.EnsureFolder(runCtx, cur.dstID, entry.Name)
+					if err != nil {
+						setErr(fmt.Errorf("ensure folder %q: %w", entry.Name, err))
+						return
+					}
 				}
-				if err := o.st.UpsertFolder(ctx, store.Folder{
+				if err := o.st.UpsertFolder(runCtx, store.Folder{
 					JobID:        jobID,
 					SourceID:     entry.ID,
 					SourceParent: cur.srcID,
@@ -268,29 +429,71 @@ func (o *Orchestrator) discoverTree(ctx context.Context, jobID string, srcRoot, 
 					DestParent:   cur.dstID,
 					Name:         entry.Name,
 				}); err != nil {
-					return 0, 0, err
+					setErr(err)
+					return
 				}
-				queue = append(queue, dirPair{srcID: entry.ID, dstID: destDirID})
+				wg.Add(1)
+				go processDir(dirPair{
+					srcID:    entry.ID,
+					dstID:    destDirID,
+					path:     filepath.Join(cur.path, entry.Name),
+					dstIsNew: dstIsNew,
+				})
 				continue
 			}
 
-			addedBytes, skipped, err := o.enqueueFile(ctx, jobID, cur.dstID, entry)
-			if err != nil {
-				return 0, 0, err
+			var existingPtr *provider.Entry
+			if !o.cfg.Overwrite && !entry.IsGoogleDoc {
+				if ex, ok := dstFiles[entry.Name]; ok {
+					existingPtr = &ex
+				}
 			}
-			totalFiles++
-			if !skipped {
-				totalBytes += addedBytes
+			rec, addedBytes, skipped := buildDiscoveredFileRecord(jobID, cur.dstID, entry, existingPtr, o.cfg)
+			batch = append(batch, rec)
+			if skipped {
+				folderSkipped++
+			} else {
+				folderAddedBytes += addedBytes
 			}
+		}
+
+		if err := o.st.UpsertFilesBatch(runCtx, batch); err != nil {
+			setErr(err)
+			return
+		}
+		if len(batch) > 0 {
+			totalFiles.Add(int64(len(batch)))
+			skippedFiles.Add(folderSkipped)
+			totalBytes.Add(folderAddedBytes)
+			phase := "indexed"
+			if !o.cfg.Overwrite {
+				phase = "checked"
+			}
+			maybeEmitScan(phase, cur.path, batch[len(batch)-1].Name, false)
 		}
 	}
 
-	return totalFiles, totalBytes, nil
+	wg.Add(1)
+	go processDir(dirPair{srcID: srcRoot.ID, dstID: dstRoot.ID, path: rootPath, dstIsNew: false})
+	wg.Wait()
+
+	if firstErr != nil {
+		return 0, 0, 0, firstErr
+	}
+	if ctx.Err() != nil {
+		return 0, 0, 0, ctx.Err()
+	}
+	return totalFiles.Load(), totalBytes.Load(), skippedFiles.Load(), nil
 }
 
-func (o *Orchestrator) enqueueFile(ctx context.Context, jobID, destParentID string, entry provider.Entry) (int64, bool, error) {
-	if entry.IsGoogleDoc && !o.cfg.ExportGDocs {
-		err := o.st.UpsertFile(ctx, store.FileRecord{
+func buildDiscoveredFileRecord(
+	jobID, destParentID string,
+	entry provider.Entry,
+	existing *provider.Entry,
+	cfg config.Config,
+) (store.FileRecord, int64, bool) {
+	if entry.IsGoogleDoc && !cfg.ExportGDocs {
+		return store.FileRecord{
 			JobID:        jobID,
 			SourceID:     entry.ID,
 			DestParentID: destParentID,
@@ -299,32 +502,24 @@ func (o *Orchestrator) enqueueFile(ctx context.Context, jobID, destParentID stri
 			Size:         entry.Size,
 			Status:       store.FileStatusSkipped,
 			LastError:    "google workspace doc skipped",
-		})
-		return 0, true, err
+		}, 0, true
 	}
 
-	if !o.cfg.Overwrite && !entry.IsGoogleDoc {
-		existing, err := o.dst.FindFile(ctx, destParentID, entry.Name)
-		if err != nil {
-			return 0, false, fmt.Errorf("check collision %q: %w", entry.Name, err)
-		}
-		if existing != nil && existing.Size == entry.Size {
-			err := o.st.UpsertFile(ctx, store.FileRecord{
-				JobID:        jobID,
-				SourceID:     entry.ID,
-				DestParentID: destParentID,
-				Name:         entry.Name,
-				MimeType:     entry.MimeType,
-				Size:         entry.Size,
-				Checksum:     entry.MD5,
-				Status:       store.FileStatusSkipped,
-				LastError:    "already exists with matching size",
-			})
-			return 0, true, err
-		}
+	if !cfg.Overwrite && !entry.IsGoogleDoc && existing != nil && existing.Size == entry.Size {
+		return store.FileRecord{
+			JobID:        jobID,
+			SourceID:     entry.ID,
+			DestParentID: destParentID,
+			Name:         entry.Name,
+			MimeType:     entry.MimeType,
+			Size:         entry.Size,
+			Checksum:     entry.MD5,
+			Status:       store.FileStatusSkipped,
+			LastError:    "already exists with matching size",
+		}, 0, true
 	}
 
-	err := o.st.UpsertFile(ctx, store.FileRecord{
+	return store.FileRecord{
 		JobID:        jobID,
 		SourceID:     entry.ID,
 		DestParentID: destParentID,
@@ -333,8 +528,7 @@ func (o *Orchestrator) enqueueFile(ctx context.Context, jobID, destParentID stri
 		Size:         entry.Size,
 		Checksum:     entry.MD5,
 		Status:       store.FileStatusPending,
-	})
-	return entry.Size, false, err
+	}, entry.Size, false
 }
 
 func (o *Orchestrator) resolveOrCreateDestRoot(ctx context.Context, dstPath string) (provider.Entry, error) {

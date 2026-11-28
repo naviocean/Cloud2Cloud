@@ -197,3 +197,47 @@ func TestSharedDriveCLIFlagsAndDrivesCommand(t *testing.T) {
 		t.Fatalf("expected error for 8MiB chunk size with OneDrive destination")
 	}
 }
+
+func TestDashboardScanningAndWorkers(t *testing.T) {
+	t.Parallel()
+
+	m := NewDashboardModel(nil, nil)
+	updated, _ := m.Update(eventMsg(engine.Event{
+		Kind:        engine.EventScanning,
+		JobID:       "job-scan",
+		Status:      "scanning",
+		SrcLabel:    "od-main:/xxx",
+		DstLabel:    "gd-toefl:/xxx",
+		ScanFolders: 12,
+		ScanPhase:   "checking",
+		FileName:    "lesson1.mp4",
+		TotalFiles:  145,
+		TotalBytes:  4 * 1024 * 1024 * 1024,
+		Message:     "/xxx/module-1",
+	}))
+	scanView := updated.(DashboardModel).View()
+	if !strings.Contains(scanView, "12 folders") || !strings.Contains(scanView, "checking") || !strings.Contains(scanView, "lesson1.mp4") {
+		t.Fatalf("expected live scanning details in view:\n%s", scanView)
+	}
+
+	updated, _ = updated.(DashboardModel).Update(eventMsg(engine.Event{
+		Kind:        engine.EventProgress,
+		JobID:       "job-scan",
+		Status:      "running",
+		WorkerID:    "L1",
+		WorkerState: "transferring",
+		FileName:    "video.mkv",
+		IsLarge:     true,
+		BytesDelta:  512 * 1024 * 1024,
+		FileBytes:   512 * 1024 * 1024,
+		FileSize:    1024 * 1024 * 1024,
+		DoneFiles:   3,
+		TotalFiles:  145,
+		DoneBytes:   512 * 1024 * 1024,
+		TotalBytes:  4 * 1024 * 1024 * 1024,
+	}))
+	runView := updated.(DashboardModel).View()
+	if !strings.Contains(runView, "[L1] video.mkv") || !strings.Contains(runView, "3/145") || !strings.Contains(runView, "Recent Activity") {
+		t.Fatalf("expected worker slot and activity log in view:\n%s", runView)
+	}
+}

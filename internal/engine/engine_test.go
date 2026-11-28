@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/naviocean/cloud2cloud/internal/config"
 	"github.com/naviocean/cloud2cloud/internal/provider"
@@ -79,6 +80,25 @@ func newMemDest() *memDest {
 
 func (d *memDest) ResolvePath(_ context.Context, path string) (provider.Entry, error) {
 	return provider.Entry{ID: "dst-root", Name: path, IsDir: true}, nil
+}
+
+func (d *memDest) ListFolder(_ context.Context, folderID string) ([]provider.Entry, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	prefix := folderID + "/"
+	var out []provider.Entry
+	for k, e := range d.existing {
+		if len(k) > len(prefix) && k[:len(prefix)] == prefix {
+			out = append(out, *e)
+		}
+	}
+	for k, id := range d.folders {
+		if len(k) > len(prefix) && k[:len(prefix)] == prefix {
+			name := k[len(prefix):]
+			out = append(out, provider.Entry{ID: id, Name: name, ParentID: folderID, IsDir: true})
+		}
+	}
+	return out, nil
 }
 
 func (d *memDest) EnsureFolder(_ context.Context, parentID, name string) (string, error) {
@@ -364,4 +384,157 @@ func TestEngineMD5MismatchRateLimitAndQuotaPause(t *testing.T) {
 			t.Fatalf("job status = %q, want paused_quota", job.Status)
 		}
 	})
+
+	t.Run("modified local source file is skipped without failing job", func(t *testing.T) {
+		t.Parallel()
+		cfg := testEngineConfig(t)
+		st, err := store.Open(context.Background(), cfg.DBPath)
+		if err != nil {
+			t.Fatalf("store.Open() err = %v", err)
+		}
+		defer st.Close()
+
+		src := &modifiedSource{
+			memSource: &memSource{
+				folders: map[string][]provider.Entry{
+					"src-root": {
+						{ID: "mod-1", Name: "growing.log", Size: 10, MimeType: "text/plain"},
+						{ID: "ok-1", Name: "ok.txt", Size: 2, MimeType: "text/plain"},
+					},
+				},
+				data: map[string][]byte{"ok-1": []byte("ok")},
+			},
+			modifiedID: "mod-1",
+		}
+		dst := newMemDest()
+		orch := NewOrchestrator(cfg, st, src, dst)
+		jobID, err := orch.StartSync(context.Background(), "local", "local", "/tmp/src", "gd", "gdrive", "/", nil)
+		if err != nil {
+			t.Fatalf("StartSync() err = %v, want nil", err)
+		}
+		counts, _ := st.GetJobFileCounts(context.Background(), jobID)
+		if counts.Done != 1 || counts.Skipped != 1 || counts.Failed != 0 {
+			t.Fatalf("unexpected counts: %+v", counts)
+		}
+	})
+}
+
+type modifiedSource struct {
+	*memSource
+	modifiedID string
+}
+
+func (m *modifiedSource) ReadRange(ctx context.Context, file provider.Entry, offset, length int64) (io.ReadCloser, error) {
+	if file.ID == m.modifiedID {
+		return nil, provider.ErrSourceModified
+	}
+	return m.memSource.ReadRange(ctx, file, offset, length)
+}
+
+func TestParallelDiscoveryUsesListFolderNotFindFile(t *testing.T) {
+	t.Parallel()
+
+	cfg := testEngineConfig(t)
+	st, err := store.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatalf("store.Open() err = %v", err)
+	}
+	defer st.Close()
+
+	src := &memSource{
+		folders: map[string][]provider.Entry{
+			"src-root": {
+				{ID: "d1", Name: "sub1", IsDir: true},
+				{ID: "d2", Name: "sub2", IsDir: true},
+				{ID: "f1", Name: "root-dup.txt", Size: 3, MimeType: "text/plain"},
+			},
+			"d1": {
+				{ID: "f2", Name: "a.txt", Size: 2, MimeType: "text/plain"},
+				{ID: "f3", Name: "b.txt", Size: 2, MimeType: "text/plain"},
+			},
+			"d2": {
+				{ID: "f4", Name: "c.txt", Size: 2, MimeType: "text/plain"},
+			},
+		},
+		data: map[string][]byte{
+			"f2": []byte("aa"),
+			"f3": []byte("bb"),
+			"f4": []byte("cc"),
+		},
+	}
+
+	dst := &noFindFileDest{memDest: newMemDest()}
+	dst.existing["dst-root/root-dup.txt"] = &provider.Entry{ID: "ex-dup", Name: "root-dup.txt", Size: 3}
+
+	orch := NewOrchestrator(cfg, st, src, dst)
+	jobID, err := orch.StartSync(context.Background(), "od", "onedrive", "/", "gd", "gdrive", "/", nil)
+	if err != nil {
+		t.Fatalf("StartSync() err = %v", err)
+	}
+	if dst.findCalls.Load() != 0 {
+		t.Fatalf("expected 0 FindFile calls during folder discovery, got %d", dst.findCalls.Load())
+	}
+	counts, _ := st.GetJobFileCounts(context.Background(), jobID)
+	if counts.Done != 3 || counts.Skipped != 1 || counts.Failed != 0 {
+		t.Fatalf("unexpected counts: %+v", counts)
+	}
+}
+
+type noFindFileDest struct {
+	*memDest
+	findCalls atomic.Int64
+}
+
+func (d *noFindFileDest) FindFile(ctx context.Context, parentID, name string) (*provider.Entry, error) {
+	d.findCalls.Add(1)
+	return d.memDest.FindFile(ctx, parentID, name)
+}
+
+func TestAIMDLimiterAndPrefetchStreaming(t *testing.T) {
+	t.Parallel()
+
+	lim := NewAIMDLimiter(4)
+	if lim.Limit() != 4 {
+		t.Fatalf("initial limit = %d, want 4", lim.Limit())
+	}
+	lim.OnRateLimit(10 * time.Millisecond)
+	if lim.Limit() != 2 {
+		t.Fatalf("expected halved limit 2 after 429, got %d", lim.Limit())
+	}
+	for i := 0; i < 4; i++ {
+		lim.OnSuccess()
+	}
+	if lim.Limit() != 3 {
+		t.Fatalf("expected AIMD recovery to 3, got %d", lim.Limit())
+	}
+
+	cfg := testEngineConfig(t)
+	cfg.PrefetchChunks = true
+	st, err := store.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	largeBytes := bytes.Repeat([]byte("P"), 2*1024*1024+777)
+	sum := md5.Sum(largeBytes)
+	src := &memSource{
+		folders: map[string][]provider.Entry{
+			"src-root": {{ID: "p1", Name: "prefetch.bin", Size: int64(len(largeBytes)), MimeType: "application/octet-stream", MD5: hex.EncodeToString(sum[:])}},
+		},
+		data: map[string][]byte{"p1": largeBytes},
+	}
+	dst := newMemDest()
+	orch := NewOrchestrator(cfg, st, src, dst)
+	jobID, err := orch.StartSync(context.Background(), "od", "onedrive", "/", "gd", "gdrive", "/", nil)
+	if err != nil {
+		t.Fatalf("StartSync with prefetch err = %v", err)
+	}
+	counts, _ := st.GetJobFileCounts(context.Background(), jobID)
+	if counts.Done != 1 || counts.Failed != 0 {
+		t.Fatalf("unexpected counts: %+v", counts)
+	}
+	if !bytes.Equal(dst.files["dst-root/prefetch.bin"], largeBytes) {
+		t.Fatalf("uploaded bytes mismatch with prefetch enabled")
+	}
 }

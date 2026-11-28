@@ -4,3 +4,5 @@
 *.db-shm
 /c2c
 .DS_Store
+/docs/
+/.agent-memory/

@@ -18,11 +18,14 @@ import (
 	"github.com/naviocean/cloud2cloud/internal/engine"
 	"github.com/naviocean/cloud2cloud/internal/provider"
 	"github.com/naviocean/cloud2cloud/internal/provider/gdrive"
+	"github.com/naviocean/cloud2cloud/internal/provider/local"
 	"github.com/naviocean/cloud2cloud/internal/provider/onedrive"
 	"github.com/naviocean/cloud2cloud/internal/store"
 	"github.com/spf13/cobra"
 	"golang.org/x/oauth2"
 )
+
+const localSourceProfile = "local"
 
 // NewRootCmd builds the c2c CLI command tree.
 func NewRootCmd(cfg *config.Config) *cobra.Command {
@@ -67,6 +70,9 @@ func newAuthAddCmd(cfg *config.Config) *cobra.Command {
 			name := strings.TrimSpace(args[0])
 			if name == "" {
 				return errors.New("profile name cannot be empty")
+			}
+			if strings.EqualFold(name, localSourceProfile) {
+				return errors.New(`profile name "local" is reserved for local filesystem source`)
 			}
 			ts, err := auth.NewTokenStore(cfg.TokenFilePath)
 			if err != nil {
@@ -199,10 +205,13 @@ func newSyncCmd(cfg *config.Config) *cobra.Command {
 		Short: "Stream files directly from source cloud to Google Drive without disk caching",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			tuneRes := applyHardwareTuning(cmd, cfg)
 			if err := cfg.Validate(); err != nil {
 				return err
 			}
-			warnIfNoGOMEMLIMIT(cmd.ErrOrStderr())
+			if tuneRes.AppliedMemLimit == 0 {
+				warnIfNoGOMEMLIMIT(cmd.ErrOrStderr())
+			}
 
 			srcProfileName, srcPath, err := ParseRemoteRef(args[0])
 			if err != nil {
@@ -212,12 +221,15 @@ func newSyncCmd(cfg *config.Config) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("invalid destination %q: %w", args[1], err)
 			}
+			if strings.EqualFold(dstProfileName, localSourceProfile) {
+				return errors.New("local destination is not supported; local:/path can only be used as source")
+			}
 
 			ts, err := auth.NewTokenStore(cfg.TokenFilePath)
 			if err != nil {
 				return err
 			}
-			srcProf, err := ts.Get(srcProfileName)
+			srcProf, err := resolveSourceProfile(ts, srcProfileName)
 			if err != nil {
 				return err
 			}
@@ -302,10 +314,13 @@ func newResumeCmd(cfg *config.Config) *cobra.Command {
 		Short: "Resume an interrupted or quota-paused migration job",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			tuneRes := applyHardwareTuning(cmd, cfg)
 			if err := cfg.Validate(); err != nil {
 				return err
 			}
-			warnIfNoGOMEMLIMIT(cmd.ErrOrStderr())
+			if tuneRes.AppliedMemLimit == 0 {
+				warnIfNoGOMEMLIMIT(cmd.ErrOrStderr())
+			}
 
 			st, err := store.Open(cmd.Context(), cfg.DBPath)
 			if err != nil {
@@ -321,7 +336,7 @@ func newResumeCmd(cfg *config.Config) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			srcProf, err := ts.Get(job.SrcProfile)
+			srcProf, err := resolveSourceProfile(ts, job.SrcProfile)
 			if err != nil {
 				return err
 			}
@@ -402,12 +417,22 @@ func newStatusCmd(cfg *config.Config) *cobra.Command {
 }
 
 func bindTransferFlags(cmd *cobra.Command, cfg *config.Config) {
+	cmd.Flags().StringVar(&cfg.Profile, "profile", cfg.Profile, "hardware tuning profile: auto, low, medium, or high")
 	cmd.Flags().Int64Var(&cfg.ChunkSize, "chunk-size", cfg.ChunkSize, "resumable chunk size in bytes (multiple of 256KiB)")
 	cmd.Flags().IntVar(&cfg.LargeLaneWorkers, "large-workers", cfg.LargeLaneWorkers, "concurrent workers for large files")
 	cmd.Flags().IntVar(&cfg.SmallLaneWorkers, "small-workers", cfg.SmallLaneWorkers, "concurrent workers for small files")
 	cmd.Flags().BoolVar(&cfg.ExportGDocs, "export-gdocs", cfg.ExportGDocs, "export Google Docs/Sheets/Slides to Office formats")
 	cmd.Flags().BoolVar(&cfg.Overwrite, "overwrite", cfg.Overwrite, "overwrite destination files even when name and size match")
 	cmd.Flags().BoolVar(&cfg.NoTUI, "no-tui", cfg.NoTUI, "disable interactive TUI and print plain log lines")
+}
+
+func applyHardwareTuning(cmd *cobra.Command, cfg *config.Config) config.TuneResult {
+	explicit := map[string]bool{
+		"chunk-size":    cmd.Flags().Changed("chunk-size"),
+		"large-workers": cmd.Flags().Changed("large-workers"),
+		"small-workers": cmd.Flags().Changed("small-workers"),
+	}
+	return config.ApplyHardwareProfile(cfg, explicit)
 }
 
 // ParseRemoteRef splits "<profile>:<path>" into profile and path.
@@ -427,6 +452,13 @@ func ParseRemoteRef(ref string) (string, string, error) {
 	return profile, path, nil
 }
 
+func resolveSourceProfile(ts *auth.TokenStore, profileName string) (auth.Profile, error) {
+	if strings.EqualFold(profileName, localSourceProfile) {
+		return auth.Profile{Name: localSourceProfile, Provider: localSourceProfile}, nil
+	}
+	return ts.Get(profileName)
+}
+
 func buildProviders(ctx context.Context, ts *auth.TokenStore, srcProf, dstProf auth.Profile, srcDriveID, dstDriveID string) (provider.Source, provider.Dest, error) {
 	if srcDriveID != "" && srcProf.Provider != auth.ProviderGDrive {
 		return nil, nil, fmt.Errorf("--src-drive-id is only supported when source provider is gdrive, got %q", srcProf.Provider)
@@ -435,27 +467,31 @@ func buildProviders(ctx context.Context, ts *auth.TokenStore, srcProf, dstProf a
 		return nil, nil, fmt.Errorf("--dst-drive-id is only supported when destination provider is gdrive, got %q", dstProf.Provider)
 	}
 
-	srcClient, err := oauthHTTPClient(ctx, ts, srcProf)
-	if err != nil {
-		return nil, nil, fmt.Errorf("source auth %q: %w", srcProf.Name, err)
+	var src provider.Source
+	if srcProf.Provider == localSourceProfile {
+		src = local.NewClient()
+	} else {
+		srcClient, err := oauthHTTPClient(ctx, ts, srcProf)
+		if err != nil {
+			return nil, nil, fmt.Errorf("source auth %q: %w", srcProf.Name, err)
+		}
+		switch srcProf.Provider {
+		case auth.ProviderGDrive:
+			var opts []gdrive.Option
+			if srcDriveID != "" {
+				opts = append(opts, gdrive.WithDriveID(srcDriveID))
+			}
+			src = gdrive.NewClient(srcClient, opts...)
+		case auth.ProviderOneDrive:
+			src = onedrive.NewClient(srcClient)
+		default:
+			return nil, nil, fmt.Errorf("unsupported source provider %q", srcProf.Provider)
+		}
 	}
+
 	dstClient, err := oauthHTTPClient(ctx, ts, dstProf)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dest auth %q: %w", dstProf.Name, err)
-	}
-
-	var src provider.Source
-	switch srcProf.Provider {
-	case auth.ProviderGDrive:
-		var opts []gdrive.Option
-		if srcDriveID != "" {
-			opts = append(opts, gdrive.WithDriveID(srcDriveID))
-		}
-		src = gdrive.NewClient(srcClient, opts...)
-	case auth.ProviderOneDrive:
-		src = onedrive.NewClient(srcClient)
-	default:
-		return nil, nil, fmt.Errorf("unsupported source provider %q", srcProf.Provider)
 	}
 
 	var dst provider.Dest
@@ -516,7 +552,7 @@ func executeWithUI(ctx context.Context, noTUI bool, out io.Writer, runFn func(co
 		return <-errCh
 	}
 
-	prog := tea.NewProgram(NewDashboardModel(events, cancel), tea.WithOutput(out))
+	prog := tea.NewProgram(NewDashboardModel(events, cancel), tea.WithOutput(out), tea.WithAltScreen())
 	if _, tuiErr := prog.Run(); tuiErr != nil {
 		cancel()
 		<-errCh

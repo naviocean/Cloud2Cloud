@@ -19,6 +19,8 @@ var (
 	ErrNotFound = errors.New("remote item not found")
 	// ErrUnauthorized indicates invalid or expired credentials/download URL.
 	ErrUnauthorized = errors.New("provider unauthorized")
+	// ErrSourceModified indicates a source file changed size during transfer.
+	ErrSourceModified = errors.New("source file modified during transfer")
 )
 
 // RateLimitError wraps ErrRateLimited with an optional server-provided Retry-After duration.
@@ -76,9 +78,10 @@ type Source interface {
 	ExportFile(ctx context.Context, file Entry, targetMime string) (io.ReadCloser, error)
 }
 
-// Dest abstracts folder creation, collision lookup, and zero-disk uploads to Google Drive.
+// Dest abstracts folder creation, collision lookup, and zero-disk uploads to Google Drive or OneDrive.
 type Dest interface {
 	ResolvePath(ctx context.Context, path string) (Entry, error)
+	ListFolder(ctx context.Context, folderID string) ([]Entry, error)
 	EnsureFolder(ctx context.Context, parentID, name string) (string, error)
 	FindFile(ctx context.Context, parentID, name string) (*Entry, error)
 	UploadMultipart(ctx context.Context, meta UploadMeta, body io.Reader) (UploadResult, error)

@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -18,6 +19,7 @@ type WorkerPool struct {
 	src        provider.Source
 	dst        provider.Dest
 	pool       *ChunkPool
+	limiter    *AIMDLimiter
 	jobID      string
 	onProgress ProgressFunc
 }
@@ -38,12 +40,25 @@ func NewWorkerPool(
 	jobID string,
 	onProgress ProgressFunc,
 ) *WorkerPool {
+	largeSlots := cfg.LargeLaneWorkers
+	if cfg.PrefetchChunks {
+		largeSlots *= 2
+	}
+	if largeSlots < 1 {
+		largeSlots = 1
+	}
+	smallReserved := min(cfg.SmallLaneWorkers, 2)
+	if smallReserved < 2 {
+		smallReserved = 2
+	}
+	totalWorkers := max(1, cfg.LargeLaneWorkers+cfg.SmallLaneWorkers)
 	return &WorkerPool{
 		cfg:        cfg,
 		st:         st,
 		src:        src,
 		dst:        dst,
-		pool:       NewChunkPool(cfg.ChunkSize),
+		pool:       NewBoundedChunkPool(cfg.ChunkSize, largeSlots+smallReserved, smallReserved),
+		limiter:    NewAIMDLimiter(totalWorkers),
 		jobID:      jobID,
 		onProgress: onProgress,
 	}
@@ -71,11 +86,21 @@ func (wp *WorkerPool) Run(ctx context.Context, files []store.FileRecord) PoolRes
 	}
 
 	var wg sync.WaitGroup
-	startWorkers := func(count int, ch <-chan store.FileRecord) {
+	startWorkers := func(prefix string, isLarge bool, count int, ch <-chan store.FileRecord) {
 		for i := 0; i < count; i++ {
+			workerID := fmt.Sprintf("%s%d", prefix, i+1)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				emitWorker := func(u ProgressUpdate) {
+					if wp.onProgress == nil {
+						return
+					}
+					u.WorkerID = workerID
+					wp.onProgress(u)
+				}
+				defer emitWorker(ProgressUpdate{WorkerState: "idle", IsLarge: isLarge})
+
 				for {
 					select {
 					case <-runCtx.Done():
@@ -84,8 +109,22 @@ func (wp *WorkerPool) Run(ctx context.Context, files []store.FileRecord) PoolRes
 						if !ok {
 							return
 						}
-						err := StreamFile(runCtx, wp.cfg, wp.st, wp.src, wp.dst, wp.pool, wp.jobID, rec, wp.onProgress)
+						emitWorker(ProgressUpdate{
+							WorkerState: "transferring",
+							FileName:    rec.Name,
+							IsLarge:     isLarge,
+							FileBytes:   rec.UploadedBytes,
+							FileSize:    rec.Size,
+						})
+						err := streamFileWithLimiter(runCtx, wp.cfg, wp.st, wp.src, wp.dst, wp.pool, wp.limiter, wp.jobID, rec, emitWorker)
 						if err == nil {
+							emitWorker(ProgressUpdate{
+								WorkerState: "done",
+								FileName:    rec.Name,
+								IsLarge:     isLarge,
+								FileBytes:   rec.Size,
+								FileSize:    rec.Size,
+							})
 							continue
 						}
 						if errors.Is(err, provider.ErrQuotaExceeded) {
@@ -97,6 +136,12 @@ func (wp *WorkerPool) Run(ctx context.Context, files []store.FileRecord) PoolRes
 						if runCtx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 							return
 						}
+						emitWorker(ProgressUpdate{
+							WorkerState: "failed",
+							FileName:    rec.Name,
+							IsLarge:     isLarge,
+							Message:     err.Error(),
+						})
 						failedCount.Add(1)
 						recordErr(err)
 					}
@@ -105,8 +150,8 @@ func (wp *WorkerPool) Run(ctx context.Context, files []store.FileRecord) PoolRes
 		}
 	}
 
-	startWorkers(wp.cfg.LargeLaneWorkers, largeCh)
-	startWorkers(wp.cfg.SmallLaneWorkers, smallCh)
+	startWorkers("L", true, wp.cfg.LargeLaneWorkers, largeCh)
+	startWorkers("S", false, wp.cfg.SmallLaneWorkers, smallCh)
 
 	// Dispatch files without holding locks; feeder exits immediately on cancellation.
 	var feederWG sync.WaitGroup
